@@ -10,19 +10,51 @@ struct DocumentPane: View {
     @State private var renameText = ""
     @State private var removingID: UUID?
     @State private var showingHighlights = false
+    @State private var split: SplitReader?
 
     var body: some View {
         VStack(spacing: 0) {
             tabBar
             Divider()
             if let doc = session.activeDocument, let pdf = session.pdfDocument(for: doc.id) {
-                PDFKitView(session: session,
-                           documentID: doc.id,
-                           document: pdf,
-                           highlights: session.highlights(in: doc.id),
-                           excerpts: session.excerptMarks(in: doc.id),
-                           revealRequest: session.revealRequest,
-                           clearSelectionToken: session.clearSelectionToken)
+                VStack(spacing: 0) {
+                    PDFKitView(session: session,
+                               documentID: doc.id,
+                               document: pdf,
+                               highlights: session.highlights(in: doc.id),
+                               excerpts: session.excerptMarks(in: doc.id),
+                               revealRequest: session.revealRequest,
+                               clearSelectionToken: session.clearSelectionToken,
+                               onPageChange: { session.readingPosition[doc.id] = $0 },
+                               onCollapse: { page in openSplit(at: page) })
+                    if let split = activeSplit, let lower = session.pdfDocument(for: split.documentID) {
+                        PageStrip(document: lower,
+                                  currentPage: split.currentPage,
+                                  documents: session.project.documents,
+                                  selectedDocumentID: split.documentID,
+                                  onPickPage: { page in
+                                      self.split?.jump = PageJump(page: page)
+                                      self.split?.currentPage = page
+                                  },
+                                  onPickDocument: { id in
+                                      self.split = SplitReader(documentID: id, jump: PageJump(page: 0), currentPage: 0)
+                                  },
+                                  onClose: { withAnimation(.easeInOut(duration: 0.2)) { self.split = nil } })
+                        PDFKitView(session: session,
+                                   documentID: split.documentID,
+                                   document: lower,
+                                   highlights: session.highlights(in: split.documentID),
+                                   excerpts: session.excerptMarks(in: split.documentID),
+                                   revealRequest: nil,
+                                   clearSelectionToken: session.clearSelectionToken,
+                                   pageJump: split.jump,
+                                   remembersPosition: false,
+                                   onPageChange: { page in
+                                       if self.split?.currentPage != page { self.split?.currentPage = page }
+                                   })
+                            .transition(.move(edge: .bottom))
+                    }
+                }
                     .overlay(alignment: .bottom) {
                         if session.currentSelection != nil {
                             selectionBar
@@ -63,6 +95,31 @@ struct DocumentPane: View {
         }
     }
 
+    /// The split reader, if its document still exists.
+    private var activeSplit: SplitReader? {
+        guard let split, session.project.document(split.documentID) != nil else { return nil }
+        return split
+    }
+
+    /// Splits the reader: this pane keeps its place, the lower pane opens at
+    /// `page` and scrolls on its own.
+    private func openSplit(at page: Int) {
+        guard let doc = session.activeDocument else { return }
+        withAnimation(.easeInOut(duration: 0.25)) {
+            split = SplitReader(documentID: doc.id, jump: PageJump(page: page), currentPage: page)
+        }
+    }
+
+    private func toggleSplit() {
+        if split != nil {
+            withAnimation(.easeInOut(duration: 0.2)) { split = nil }
+        } else if let doc = session.activeDocument {
+            let next = (session.readingPosition[doc.id] ?? 0) + 1
+            let last = max((session.pdfDocument(for: doc.id)?.pageCount ?? 1) - 1, 0)
+            openSplit(at: min(next, last))
+        }
+    }
+
     // MARK: Tabs
 
     private var tabBar: some View {
@@ -94,6 +151,13 @@ struct DocumentPane: View {
                     }
                 }
                 .padding(.horizontal, 10)
+            }
+            if session.activeDocument != nil {
+                Button(action: toggleSplit) {
+                    Image(systemName: split == nil ? "rectangle.split.1x2" : "rectangle.split.1x2.fill")
+                }
+                .help("Split the reader (or squeeze the page with two fingers)")
+                .accessibilityLabel(split == nil ? "Split reader" : "Close split reader")
             }
             if let doc = session.activeDocument {
                 let count = session.highlights(in: doc.id).count
