@@ -49,6 +49,18 @@ final class ProjectSession {
         self.activeDocumentID = project.documents.first?.id
     }
 
+    /// Takes a newer copy of the project that arrived from another device.
+    /// Undo history is cleared since it describes the old copy.
+    func applyExternalUpdate(_ updated: Project) {
+        guard updated.id == project.id, updated != project else { return }
+        project = updated
+        pdfCache = pdfCache.filter { id, _ in updated.document(id) != nil }
+        if let active = activeDocumentID, updated.document(active) == nil {
+            activeDocumentID = updated.documents.first?.id
+        }
+        clearUndoHistory()
+    }
+
     // MARK: Documents
 
     var activeDocument: DocumentRef? {

@@ -101,6 +101,12 @@ struct ProjectView: View {
         } message: {
             Text(exportError ?? "")
         }
+        .onChange(of: session.store.externalChanges[session.project.id]) { _, _ in
+            // Another device changed this project.
+            if let updated = session.store.project(id: session.project.id) {
+                session.applyExternalUpdate(updated)
+            }
+        }
         .onChange(of: session.focusRequest) { _, request in
             // The card can't be shown if the workspace is hidden.
             if request != nil, layout == .document {

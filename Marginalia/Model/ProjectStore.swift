@@ -21,16 +21,22 @@ enum StoreError: LocalizedError {
 ///     Projects/<project-id>/project.json
 ///     Projects/<project-id>/Documents/<doc-id>.pdf
 ///
-/// Plain files keep her work readable without the app and make iCloud Drive
-/// sync a matter of moving the folder later.
+/// Plain files keep her work readable without the app, and the same layout
+/// works inside the app's iCloud Drive folder for syncing between devices.
+/// Reads and writes go through `NSFileCoordinator` so they cooperate with
+/// iCloud.
 @MainActor
 @Observable
 final class ProjectStore {
     private(set) var projects: [Project] = []
-    let rootURL: URL
+    private(set) var rootURL: URL
+    /// Bumped for a project when a newer copy arrived from another device.
+    private(set) var externalChanges: [UUID: Int] = [:]
 
     @ObservationIgnored private var pendingSaves: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private let fm = FileManager.default
+    @ObservationIgnored private var cloudQuery: NSMetadataQuery?
+    @ObservationIgnored private var cloudObservers: [NSObjectProtocol] = []
 
     init(rootURL: URL? = nil) {
         self.rootURL = rootURL ?? Self.defaultRoot()
@@ -38,7 +44,7 @@ final class ProjectStore {
         loadAll()
     }
 
-    static func defaultRoot() -> URL {
+    nonisolated static func defaultRoot() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Projects", isDirectory: true)
     }
@@ -64,14 +70,35 @@ final class ProjectStore {
     // MARK: Loading
 
     func loadAll() {
+        let folders = (try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)) ?? []
+        projects = folders.compactMap { readManifest(at: $0.appendingPathComponent("project.json")) }
+    }
+
+    private func readManifest(at url: URL) -> Project? {
+        var data: Data?
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { url in
+            data = try? Data(contentsOf: url)
+        }
+        guard let data else { return nil }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        let folders = (try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)) ?? []
-        projects = folders.compactMap { folder in
-            let url = folder.appendingPathComponent("project.json")
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return try? decoder.decode(Project.self, from: data)
+        return try? decoder.decode(Project.self, from: data)
+    }
+
+    /// Re-reads one project from disk, e.g. after another device changed it.
+    /// Ignored while a local save is pending, so unsaved edits aren't lost.
+    func reloadFromDisk(_ projectID: UUID) {
+        guard pendingSaves[projectID] == nil,
+              let fresh = readManifest(at: manifestURL(for: projectID)) else { return }
+        if let i = projects.firstIndex(where: { $0.id == projectID }) {
+            // Our own write echoing back changes nothing.
+            guard projects[i] != fresh else { return }
+            projects[i] = fresh
+        } else {
+            projects.append(fresh)
         }
+        externalChanges[projectID, default: 0] += 1
     }
 
     func project(id: UUID) -> Project? {
@@ -178,7 +205,87 @@ final class ProjectStore {
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(project)
         try fm.createDirectory(at: folder(for: project.id), withIntermediateDirectories: true)
-        try data.write(to: manifestURL(for: project.id), options: .atomic)
+
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator().coordinate(writingItemAt: manifestURL(for: project.id), options: .forReplacing,
+                                       error: &coordinationError) { url in
+            do { try data.write(to: url, options: .atomic) } catch { writeError = error }
+        }
+        if let error = coordinationError ?? writeError { throw error }
+    }
+
+    // MARK: Changing where projects live
+
+    /// Moves every project folder under `newRoot` and switches to it.
+    /// Projects already at the destination (e.g. synced from another device)
+    /// are kept, and a project present in both places keeps the newer copy.
+    /// `move` does the actual transfer; moving into or out of iCloud uses
+    /// `FileManager.setUbiquitous`, which must run off the main thread.
+    func relocate(to newRoot: URL,
+                  move: @escaping @Sendable (URL, URL) throws -> Void) async throws {
+        flushAll()
+        stopWatchingCloud()
+        try fm.createDirectory(at: newRoot, withIntermediateDirectories: true)
+
+        for project in projects {
+            let source = folder(for: project.id)
+            let destination = newRoot.appendingPathComponent(project.id.uuidString, isDirectory: true)
+            if fm.fileExists(atPath: destination.path) {
+                let there = readManifest(at: destination.appendingPathComponent("project.json"))
+                if let there, there.modifiedAt >= project.modifiedAt { continue }
+                try fm.removeItem(at: destination)
+            }
+            try await Task.detached { try move(source, destination) }.value
+        }
+        rootURL = newRoot
+        loadAll()
+    }
+
+    // MARK: iCloud
+
+    /// Watches the iCloud folder: downloads files other devices added and
+    /// reloads projects they changed. Only meaningful when the projects live
+    /// in the app's iCloud container.
+    func startWatchingCloud() {
+        stopWatchingCloud()
+        let query = NSMetadataQuery()
+        query.searchScopes = [NSMetadataQueryUbiquitousDocumentsScope]
+        query.predicate = NSPredicate(format: "%K BEGINSWITH %@", NSMetadataItemPathKey, rootURL.path)
+        let center = NotificationCenter.default
+        for name in [Notification.Name.NSMetadataQueryDidFinishGathering, .NSMetadataQueryDidUpdate] {
+            cloudObservers.append(center.addObserver(forName: name, object: query, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cloudQueryUpdated() }
+            })
+        }
+        cloudQuery = query
+        query.start()
+    }
+
+    func stopWatchingCloud() {
+        cloudQuery?.stop()
+        cloudQuery = nil
+        cloudObservers.forEach(NotificationCenter.default.removeObserver)
+        cloudObservers.removeAll()
+    }
+
+    private func cloudQueryUpdated() {
+        guard let query = cloudQuery else { return }
+        query.disableUpdates()
+        defer { query.enableUpdates() }
+
+        var changedProjects = Set<UUID>()
+        for case let item as NSMetadataItem in query.results {
+            guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { continue }
+            let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
+            if status != NSMetadataUbiquitousItemDownloadingStatusCurrent {
+                try? fm.startDownloadingUbiquitousItem(at: url)
+            } else if url.lastPathComponent == "project.json",
+                      let id = UUID(uuidString: url.deletingLastPathComponent().lastPathComponent) {
+                changedProjects.insert(id)
+            }
+        }
+        changedProjects.forEach(reloadFromDisk)
     }
 
     // MARK: Tutorial
