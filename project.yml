@@ -25,6 +25,11 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
+        NSUbiquitousContainers:
+          iCloud.com.ishansachdeva.marginalia:
+            NSUbiquitousContainerIsDocumentScopePublic: true
+            NSUbiquitousContainerName: Marginalia
+            NSUbiquitousContainerSupportedFolderLevels: Any
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown
@@ -38,7 +43,15 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
-        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": Marginalia/Marginalia-Mac.entitlements
+        # iCloud sync needs a paid Apple Developer team. Set to YES after
+        # choosing one in Xcode (Signing & Capabilities) to sign with iCloud.
+        MARGINALIA_ICLOUD: "NO"
+        ENTITLEMENTS_IOS_NO: ""
+        ENTITLEMENTS_IOS_YES: Marginalia/Marginalia-iCloud.entitlements
+        ENTITLEMENTS_MAC_NO: Marginalia/Marginalia-Mac.entitlements
+        ENTITLEMENTS_MAC_YES: Marginalia/Marginalia-Mac-iCloud.entitlements
+        "CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]": $(ENTITLEMENTS_IOS_$(MARGINALIA_ICLOUD))
+        "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": $(ENTITLEMENTS_MAC_$(MARGINALIA_ICLOUD))
   MarginaliaTests:
     type: bundle.unit-test
     platform: iOS

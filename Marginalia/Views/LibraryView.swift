@@ -3,6 +3,7 @@ import SwiftUI
 /// Home screen: every project, newest first.
 struct LibraryView: View {
     var store: ProjectStore
+    @Binding var location: StorageLocation
 
     @State private var path: [UUID] = []
     @State private var showingNewProject = false
@@ -10,6 +11,7 @@ struct LibraryView: View {
     @State private var renamingID: UUID?
     @State private var renameText = ""
     @State private var deletingID: UUID?
+    @State private var showingSettings = false
 
     private var sortedProjects: [Project] {
         store.projects.sorted { $0.modifiedAt > $1.modifiedAt }
@@ -26,6 +28,18 @@ struct LibraryView: View {
             }
             .navigationTitle("Marginalia")
             .toolbar {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button { showingSettings = true } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                }
+                ToolbarItem(placement: .navigation) {
+                    if location == .iCloud {
+                        Image(systemName: "icloud")
+                            .foregroundStyle(.secondary)
+                            .help("Projects sync through iCloud Drive")
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         newProjectName = ""
@@ -34,6 +48,9 @@ struct LibraryView: View {
                         Label("New Project", systemImage: "plus")
                     }
                 }
+            }
+            .sheet(isPresented: $showingSettings) {
+                SettingsView(store: store, location: $location)
             }
             .navigationDestination(for: UUID.self) { id in
                 if store.project(id: id) != nil {

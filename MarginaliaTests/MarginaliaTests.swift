@@ -461,3 +461,92 @@ final class PaginationTests: XCTestCase {
         XCTAssertTrue(trimmed.string?.contains("Holding") ?? false)
     }
 }
+
+@MainActor
+final class SyncTests: XCTestCase {
+    private var base: URL!
+
+    override func setUp() async throws {
+        base = FileManager.default.temporaryDirectory.appendingPathComponent("MarginaliaSync-\(UUID().uuidString)")
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: base)
+    }
+
+    private let plainMove: @Sendable (URL, URL) throws -> Void = { try FileManager.default.moveItem(at: $0, to: $1) }
+
+    func testRelocateMovesEveryProject() async throws {
+        let local = base.appendingPathComponent("Local"), cloud = base.appendingPathComponent("Cloud")
+        let store = ProjectStore(rootURL: local)
+        let tutorial = store.createTutorialProject()
+        store.createProject(named: "Contracts")
+
+        try await store.relocate(to: cloud, move: plainMove)
+
+        XCTAssertEqual(store.rootURL, cloud)
+        XCTAssertEqual(Set(store.projects.map(\.name)), ["Getting Started", "Contracts"])
+        let doc = try XCTUnwrap(store.project(id: tutorial.id)?.documents.first)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: store.fileURL(for: doc, in: tutorial.id).path),
+                      "PDFs move with their project")
+        XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: local.path)).isEmpty)
+    }
+
+    func testRelocateKeepsProjectsAlreadyAtTheDestination() async throws {
+        let local = base.appendingPathComponent("Local"), cloud = base.appendingPathComponent("Cloud")
+        let otherDevice = ProjectStore(rootURL: cloud)
+        otherDevice.createProject(named: "From the Mac")
+
+        let store = ProjectStore(rootURL: local)
+        store.createProject(named: "From the iPad")
+        try await store.relocate(to: cloud, move: plainMove)
+
+        XCTAssertEqual(Set(store.projects.map(\.name)), ["From the Mac", "From the iPad"])
+    }
+
+    func testChangesFromAnotherDeviceAreReloaded() throws {
+        let root = base.appendingPathComponent("Shared")
+        let ipad = ProjectStore(rootURL: root)
+        let project = ipad.createProject(named: "Torts")
+        let session = ProjectSession(store: ipad, project: project)
+        session.addNote(text: "Local note")
+        ipad.flushAll()
+
+        // The Mac opens the same folder and adds a card.
+        let mac = ProjectStore(rootURL: root)
+        var onMac = try XCTUnwrap(mac.project(id: project.id))
+        onMac.workspace.cards.append(Card(text: "Written on the Mac", x: 600, y: 600))
+        mac.update(onMac)
+        mac.flushAll()
+
+        ipad.reloadFromDisk(project.id)
+        XCTAssertEqual(ipad.externalChanges[project.id], 1)
+        let fresh = try XCTUnwrap(ipad.project(id: project.id))
+        session.applyExternalUpdate(fresh)
+        XCTAssertEqual(session.cards.map(\.text), ["Local note", "Written on the Mac"])
+        XCTAssertFalse(session.canUndo, "history of the old copy is dropped")
+
+        ipad.reloadFromDisk(project.id)
+        XCTAssertEqual(ipad.externalChanges[project.id], 1, "re-reading an unchanged file isn't a change")
+    }
+
+    func testReloadWaitsForPendingLocalSave() throws {
+        let root = base.appendingPathComponent("Pending")
+        let store = ProjectStore(rootURL: root)
+        var project = store.createProject(named: "Draft")
+        project.workspace.cards.append(Card(text: "Unsaved", x: 1, y: 1))
+        store.update(project)  // save is scheduled, not written yet
+
+        store.reloadFromDisk(project.id)
+        XCTAssertEqual(store.project(id: project.id)?.workspace.cards.count, 1, "unsaved edit isn't overwritten")
+        XCTAssertNil(store.externalChanges[project.id])
+    }
+
+    func testStorageDefaultsToLocal() async {
+        UserDefaults.standard.removeObject(forKey: "storageLocation")
+        XCTAssertEqual(StorageSettings.location, .local)
+        let (root, location) = await StorageSettings.resolvedRoot()
+        XCTAssertEqual(location, .local)
+        XCTAssertEqual(root, StorageSettings.localRoot)
+    }
+}
