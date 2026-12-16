@@ -348,3 +348,116 @@ final class ExportTests: XCTestCase {
         XCTAssertTrue(doc.string?.contains("Breach") ?? false, "card text stays selectable in the PDF")
     }
 }
+
+@MainActor
+final class ConversionTests: XCTestCase {
+    private func fixture(_ name: String) throws -> URL {
+        let parts = name.split(separator: ".")
+        return try XCTUnwrap(Bundle(for: ConversionTests.self)
+            .url(forResource: String(parts[0]), withExtension: String(parts[1])), "missing fixture \(name)")
+    }
+
+    private func convertedText(_ name: String) async throws -> String {
+        let data = try await DocumentConverter.pdfData(for: try fixture(name))
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        return (pdf.string ?? "").normalizedExcerpt
+    }
+
+    func testKindsByExtension() {
+        func k(_ name: String) -> DocumentConverter.Kind? {
+            DocumentConverter.kind(of: URL(fileURLWithPath: "/x/" + name))
+        }
+        XCTAssertEqual(k("a.pdf"), .pdf)
+        XCTAssertEqual(k("a.DOCX"), .office)
+        XCTAssertEqual(k("slides.pptx"), .office)
+        XCTAssertEqual(k("notes.md"), .plainText)
+        XCTAssertEqual(k("memo.rtf"), .richText)
+        XCTAssertEqual(k("page.html"), .html)
+        XCTAssertEqual(k("scan.jpeg"), .image)
+        XCTAssertNil(k("archive.zip"))
+    }
+
+    func testMarkdownBecomesSearchableText() async throws {
+        let text = try await convertedText("outline.md")
+        XCTAssertTrue(text.contains("Proximate cause limits liability"), text)
+    }
+
+    func testRichTextConverts() async throws {
+        let text = try await convertedText("memo.rtf")
+        XCTAssertTrue(text.contains("reasonable person standard"), text)
+    }
+
+    func testWordDocumentConverts() async throws {
+        let text = try await convertedText("memo.docx")
+        XCTAssertTrue(text.contains("Res ipsa loquitur"), text)
+    }
+
+    func testPowerPointSlidesConvertInOrder() async throws {
+        let text = try await convertedText("lecture.pptx")
+        let first = try XCTUnwrap(text.range(of: "Elements of negligence"))
+        let second = try XCTUnwrap(text.range(of: "Contributory negligence"))
+        let tenth = try XCTUnwrap(text.range(of: "Practice hypotheticals"))
+        XCTAssertTrue(first.lowerBound < second.lowerBound && second.lowerBound < tenth.lowerBound,
+                      "slide 10 comes after slide 2, not after slide 1")
+    }
+
+    func testWordTextExtractorReadsParagraphs() throws {
+        let text = try OfficeTextExtractor.attributedText(for: try fixture("memo.docx")).string
+        XCTAssertTrue(text.contains("Memo on negligence\n"))
+        XCTAssertTrue(text.contains("Res ipsa loquitur lets the jury infer negligence"))
+    }
+
+    func testZipReaderRejectsNonZipData() {
+        XCTAssertThrowsError(try ZipArchive(data: Data("not a zip file at all, just text".utf8)))
+    }
+
+    func testImageBecomesOnePage() async throws {
+        let data = try await DocumentConverter.pdfData(for: try fixture("handout.png"))
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertEqual(pdf.pageCount, 1)
+        let size = try XCTUnwrap(pdf.page(at: 0)?.bounds(for: .mediaBox).size)
+        XCTAssertEqual(size.width, 612, accuracy: 0.5)
+        XCTAssertEqual(size.height, 459, accuracy: 0.5, "keeps the 4:3 shape")
+    }
+
+    func testUnsupportedFileGivesAClearError() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("bundle.zip")
+        try Data([0x50, 0x4b]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        do {
+            _ = try await DocumentConverter.pdfData(for: url)
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("bundle.zip"))
+        }
+    }
+
+    func testImportingAWordFileAddsAPDFDocument() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ProjectStore(rootURL: root)
+        let session = ProjectSession(store: store, project: store.createProject(named: "Import"))
+
+        let errors = await session.importDocuments(from: [try fixture("memo.docx"), try fixture("outline.md")])
+        XCTAssertEqual(errors, [])
+        XCTAssertEqual(session.project.documents.map(\.title), ["memo", "outline"])
+        XCTAssertTrue(session.project.documents.allSatisfy { $0.fileName.hasSuffix(".pdf") })
+        XCTAssertFalse(SearchEngine.search("Res ipsa", in: session).isEmpty, "converted text is searchable")
+    }
+}
+
+@MainActor
+final class PaginationTests: XCTestCase {
+    func testTrailingBlankPagesAreTrimmed() throws {
+        let data = UIGraphicsPDFRenderer(bounds: DocumentConverter.paper).pdfData { context in
+            context.beginPage()
+            ("Holding" as NSString).draw(at: CGPoint(x: 72, y: 72), withAttributes: [.font: UIFont.systemFont(ofSize: 12)])
+            context.beginPage()
+            context.beginPage()
+        }
+        XCTAssertEqual(PDFDocument(data: data)?.pageCount, 3)
+        let trimmed = try XCTUnwrap(PDFDocument(data: DocumentConverter.trimmingTrailingBlankPages(data)))
+        XCTAssertEqual(trimmed.pageCount, 1)
+        XCTAssertTrue(trimmed.string?.contains("Holding") ?? false)
+    }
+}

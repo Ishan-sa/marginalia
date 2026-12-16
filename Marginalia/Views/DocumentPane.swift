@@ -39,9 +39,9 @@ struct DocumentPane: View {
                 ContentUnavailableView {
                     Label("No documents yet", systemImage: "doc.text")
                 } description: {
-                    Text("Add the PDFs for this project: cases, statutes, articles, slides.")
+                    Text("Add the readings for this project: PDFs, Word documents, slides, notes or photos of handouts.")
                 } actions: {
-                    Button("Add PDF…", action: onImport)
+                    Button("Add Documents…", action: onImport)
                         .buttonStyle(.borderedProminent)
                 }
             }
@@ -110,7 +110,7 @@ struct DocumentPane: View {
             Button(action: onImport) {
                 Image(systemName: "plus")
             }
-            .help("Add PDF")
+            .help("Add documents")
             .padding(.trailing, 12)
         }
         .padding(.vertical, 8)

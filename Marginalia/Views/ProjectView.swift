@@ -31,6 +31,7 @@ struct ProjectView: View {
     @State private var showingImporter = false
     @State private var showingSearch = false
     @State private var importErrors: [String] = []
+    @State private var importing = false
     @State private var exported: ExportedFile?
     @State private var exportError: String?
 
@@ -87,7 +88,7 @@ struct ProjectView: View {
                 }
 
                 Button { showingImporter = true } label: {
-                    Label("Add PDF", systemImage: "doc.badge.plus")
+                    Label("Add Documents", systemImage: "doc.badge.plus")
                 }
             }
         }
@@ -107,13 +108,24 @@ struct ProjectView: View {
             }
         }
         .fileImporter(isPresented: $showingImporter,
-                      allowedContentTypes: [.pdf],
+                      allowedContentTypes: DocumentConverter.importableTypes,
                       allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                importErrors = session.importDocuments(from: urls)
+                importing = true
+                Task {
+                    importErrors = await session.importDocuments(from: urls)
+                    importing = false
+                }
             case .failure(let error):
                 importErrors = [error.localizedDescription]
+            }
+        }
+        .overlay {
+            if importing {
+                ProgressView("Adding documents…")
+                    .padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
             }
         }
         .alert("Some files couldn't be added",

@@ -63,13 +63,24 @@ final class ProjectSession {
         return doc
     }
 
-    /// Imports PDFs and returns the error messages for any that failed.
+    /// Imports documents (converting non-PDFs to PDF) and returns the error
+    /// messages for any that failed.
     @discardableResult
-    func importDocuments(from urls: [URL]) -> [String] {
+    func importDocuments(from urls: [URL]) async -> [String] {
         var errors: [String] = []
         for url in urls {
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
-                let ref = try store.copyDocument(from: url, into: project.id)
+                let ref: DocumentRef
+                if DocumentConverter.kind(of: url) == .pdf {
+                    ref = try store.copyDocument(from: url, into: project.id)
+                } else {
+                    let data = try await DocumentConverter.pdfData(for: url)
+                    ref = try store.writeDocument(data: data,
+                                                  title: url.deletingPathExtension().lastPathComponent,
+                                                  into: project.id)
+                }
                 project.documents.append(ref)
                 activeDocumentID = ref.id
             } catch {
