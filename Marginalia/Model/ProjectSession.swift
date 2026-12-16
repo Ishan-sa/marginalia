@@ -90,6 +90,8 @@ final class ProjectSession {
         }
         pdfCache[id] = nil
         store.removeDocumentFile(ref, in: project.id)
+        // Older states would point at a file that no longer exists.
+        clearUndoHistory()
         if activeDocumentID == id { activeDocumentID = project.documents.first?.id }
         commit()
     }
@@ -140,12 +142,14 @@ final class ProjectSession {
     func highlightSelection(_ color: MarkColor) {
         guard let anchor = anchorForCurrentSelection() else { return }
         let text = currentSelection?.string?.normalizedExcerpt ?? ""
+        recordUndo()
         project.highlights.append(Highlight(anchor: anchor, color: color, text: text))
         clearSelection()
         commit()
     }
 
     func removeHighlight(_ id: UUID) {
+        recordUndo()
         project.highlights.removeAll { $0.id == id }
         commit()
     }
@@ -187,6 +191,7 @@ final class ProjectSession {
               let text = currentSelection?.string?.normalizedExcerpt, !text.isEmpty else { return nil }
         let position = point.map(clamped) ?? nextCardPosition()
         let card = Card(text: text, anchor: anchor, x: position.x, y: position.y, color: .blue)
+        recordUndo()
         project.workspace.cards.append(card)
         pulsingCardID = card.id
         clearSelection()
@@ -198,6 +203,7 @@ final class ProjectSession {
     func addNote(at point: CGPoint? = nil, text: String = "") -> Card {
         let position = point.map(clamped) ?? nextCardPosition()
         let card = Card(text: text, x: position.x, y: position.y, color: .yellow)
+        recordUndo()
         project.workspace.cards.append(card)
         commit()
         return card
@@ -205,6 +211,7 @@ final class ProjectSession {
 
     func moveCard(_ id: UUID, to point: CGPoint) {
         guard let i = cards.firstIndex(where: { $0.id == id }) else { return }
+        recordUndo()
         project.workspace.cards[i].position = clamped(point)
         // Bring the moved card to the front.
         let card = project.workspace.cards.remove(at: i)
@@ -214,17 +221,21 @@ final class ProjectSession {
 
     func updateCardText(_ id: UUID, _ text: String) {
         guard let i = cards.firstIndex(where: { $0.id == id }), cards[i].text != text else { return }
+        // A burst of typing in one card is one undo step.
+        recordUndo(coalescing: "text-\(id)")
         project.workspace.cards[i].text = text
         commit()
     }
 
     func setCardColor(_ id: UUID, _ color: MarkColor) {
-        guard let i = cards.firstIndex(where: { $0.id == id }) else { return }
+        guard let i = cards.firstIndex(where: { $0.id == id }), cards[i].color != color else { return }
+        recordUndo()
         project.workspace.cards[i].color = color
         commit()
     }
 
     func deleteCard(_ id: UUID) {
+        recordUndo()
         project.workspace.cards.removeAll { $0.id == id }
         project.workspace.links.removeAll { $0.from == id || $0.to == id }
         commit()
@@ -233,6 +244,7 @@ final class ProjectSession {
     /// Connects two cards, or disconnects them if they are already connected.
     func toggleLink(_ a: UUID, _ b: UUID) {
         guard a != b else { return }
+        recordUndo()
         if let existing = links.firstIndex(where: { $0.connects(a, b) }) {
             project.workspace.links.remove(at: existing)
         } else {
@@ -242,14 +254,88 @@ final class ProjectSession {
     }
 
     func removeLinks(for id: UUID) {
+        recordUndo()
         project.workspace.links.removeAll { $0.from == id || $0.to == id }
         commit()
     }
 
     func updateDrawing(_ data: Data) {
         guard data != project.workspace.drawing else { return }
+        recordUndo()
         project.workspace.drawing = data
         commit()
+    }
+
+    // MARK: Undo
+
+    private struct Snapshot {
+        var highlights: [Highlight]
+        var workspace: Workspace
+    }
+
+    @ObservationIgnored private var undoStack: [Snapshot] = []
+    @ObservationIgnored private var redoStack: [Snapshot] = []
+    @ObservationIgnored private var coalesceKey: String?
+    @ObservationIgnored private var coalesceTime = Date.distantPast
+    private(set) var canUndo = false
+    private(set) var canRedo = false
+    /// Bumped when the drawing is replaced from outside the ink canvas (undo,
+    /// redo), so the canvas knows to reload it.
+    private(set) var drawingRevision = 0
+
+    private static let undoLimit = 200
+
+    private var snapshot: Snapshot {
+        Snapshot(highlights: project.highlights, workspace: project.workspace)
+    }
+
+    /// Saves the current state before a change. Changes sharing a
+    /// `coalescing` key within a second and a half count as one step.
+    private func recordUndo(coalescing key: String? = nil) {
+        let now = Date()
+        if let key, key == coalesceKey, now.timeIntervalSince(coalesceTime) < 1.5 {
+            coalesceTime = now
+            return
+        }
+        undoStack.append(snapshot)
+        if undoStack.count > Self.undoLimit { undoStack.removeFirst() }
+        redoStack.removeAll()
+        coalesceKey = key
+        coalesceTime = now
+        refreshUndoFlags()
+    }
+
+    func undo() {
+        guard let previous = undoStack.popLast() else { return }
+        redoStack.append(snapshot)
+        apply(previous)
+    }
+
+    func redo() {
+        guard let next = redoStack.popLast() else { return }
+        undoStack.append(snapshot)
+        apply(next)
+    }
+
+    private func apply(_ state: Snapshot) {
+        if state.workspace.drawing != project.workspace.drawing { drawingRevision += 1 }
+        project.highlights = state.highlights
+        project.workspace = state.workspace
+        coalesceKey = nil
+        refreshUndoFlags()
+        commit()
+    }
+
+    private func clearUndoHistory() {
+        undoStack.removeAll()
+        redoStack.removeAll()
+        coalesceKey = nil
+        refreshUndoFlags()
+    }
+
+    private func refreshUndoFlags() {
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
     }
 
     // MARK: Persistence

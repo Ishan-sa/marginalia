@@ -139,3 +139,96 @@ final class MarginaliaTests: XCTestCase {
                        "a duty of care that is foreseeable")
     }
 }
+
+@MainActor
+final class UndoTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUp() async throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MarginaliaUndo-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+
+    private func makeSession() -> ProjectSession {
+        let store = ProjectStore(rootURL: tempRoot)
+        return ProjectSession(store: store, project: store.createProject(named: "Undo"))
+    }
+
+    func testUndoAndRedoAMove() throws {
+        let session = makeSession()
+        let card = session.addNote(at: CGPoint(x: 400, y: 400), text: "A")
+        session.moveCard(card.id, to: CGPoint(x: 900, y: 700))
+        XCTAssertEqual(session.card(card.id)?.position, CGPoint(x: 900, y: 700))
+
+        session.undo()
+        XCTAssertEqual(session.card(card.id)?.position, CGPoint(x: 400, y: 400))
+        XCTAssertTrue(session.canRedo)
+
+        session.redo()
+        XCTAssertEqual(session.card(card.id)?.position, CGPoint(x: 900, y: 700))
+    }
+
+    func testUndoDeleteRestoresCardAndItsConnections() {
+        let session = makeSession()
+        let a = session.addNote(text: "A")
+        let b = session.addNote(text: "B")
+        session.toggleLink(a.id, b.id)
+        session.deleteCard(a.id)
+        XCTAssertNil(session.card(a.id))
+        XCTAssertTrue(session.links.isEmpty)
+
+        session.undo()
+        XCTAssertNotNil(session.card(a.id))
+        XCTAssertEqual(session.links.count, 1)
+    }
+
+    func testTypingBurstIsOneUndoStep() {
+        let session = makeSession()
+        let note = session.addNote(text: "")
+        for text in ["D", "Du", "Dut", "Duty"] { session.updateCardText(note.id, text) }
+        XCTAssertEqual(session.card(note.id)?.text, "Duty")
+
+        session.undo()
+        XCTAssertEqual(session.card(note.id)?.text, "", "whole word undone at once")
+        session.undo()
+        XCTAssertNil(session.card(note.id), "next undo removes the note")
+        XCTAssertFalse(session.canUndo)
+    }
+
+    func testNewChangeClearsRedo() {
+        let session = makeSession()
+        let note = session.addNote(text: "A")
+        session.setCardColor(note.id, .pink)
+        session.undo()
+        XCTAssertTrue(session.canRedo)
+        session.setCardColor(note.id, .green)
+        XCTAssertFalse(session.canRedo)
+    }
+
+    func testUndoDrawingBumpsRevision() {
+        let session = makeSession()
+        let before = session.drawingRevision
+        session.updateDrawing(Data([1, 2, 3]))
+        session.undo()
+        XCTAssertEqual(session.project.workspace.drawing, Data())
+        XCTAssertEqual(session.drawingRevision, before + 1)
+    }
+
+    func testUndoRestoresRemovedHighlight() throws {
+        let store = ProjectStore(rootURL: tempRoot)
+        let project = store.createTutorialProject()
+        let session = ProjectSession(store: store, project: project)
+        let docID = try XCTUnwrap(project.documents.first?.id)
+        let pdf = try XCTUnwrap(session.pdfDocument(for: docID))
+        session.selectionChanged(try XCTUnwrap(pdf.findString("fog", withOptions: []).first), in: docID)
+        session.highlightSelection(.orange)
+        let id = try XCTUnwrap(session.highlights(in: docID).first?.id)
+        session.removeHighlight(id)
+        session.undo()
+        XCTAssertEqual(session.highlights(in: docID).map(\.id), [id])
+    }
+}
