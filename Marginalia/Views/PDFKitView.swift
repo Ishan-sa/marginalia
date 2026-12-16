@@ -7,7 +7,7 @@ struct PDFKitView: UIViewRepresentable {
     let documentID: UUID
     let document: PDFDocument
     let highlights: [Highlight]
-    let excerptAnchors: [TextAnchor]
+    let excerpts: [ExcerptMark]
     let revealRequest: RevealRequest?
     let clearSelectionToken: Int
 
@@ -20,12 +20,20 @@ struct PDFKitView: UIViewRepresentable {
         view.displayDirection = .vertical
         view.pageShadowsEnabled = true
         view.backgroundColor = .secondarySystemBackground
+        view.pageOverlayViewProvider = context.coordinator
         NotificationCenter.default.addObserver(
             context.coordinator,
             selector: #selector(Coordinator.selectionChanged(_:)),
             name: .PDFViewSelectionChanged,
             object: view
         )
+        // Tapping excerpted (underlined) text jumps to its card. The tap runs
+        // alongside PDFKit's own gestures so selection still works.
+        let tap = UITapGestureRecognizer(target: context.coordinator,
+                                         action: #selector(Coordinator.tapped(_:)))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
         return view
     }
 
@@ -39,6 +47,7 @@ struct PDFKitView: UIViewRepresentable {
                let page = view.currentPage {
                 session.readingPosition[oldID] = old.index(for: page)
             }
+            coordinator.overlays.removeAll()
             view.document = document
             coordinator.marksSignature = nil
             if let saved = session.readingPosition[documentID], let page = document.page(at: saved) {
@@ -47,10 +56,11 @@ struct PDFKitView: UIViewRepresentable {
         }
         coordinator.documentID = documentID
 
-        let signature = MarksSignature(highlights: highlights, excerpts: excerptAnchors)
+        let signature = MarksSignature(highlights: highlights, excerpts: excerpts)
         if coordinator.marksSignature != signature {
             coordinator.marksSignature = signature
-            Self.applyMarks(to: document, highlights: highlights, excerpts: excerptAnchors)
+            coordinator.layout = PDFMarks.layout(in: document, highlights: highlights, excerpts: excerpts)
+            coordinator.refreshOverlays()
         }
 
         if coordinator.lastClearToken != clearSelectionToken {
@@ -93,54 +103,20 @@ struct PDFKitView: UIViewRepresentable {
         view.go(to: PDFDestination(page: page, at: CGPoint(x: 0, y: top)))
     }
 
-    // MARK: Marks
-
-    private static let markPrefix = "marginalia"
-
-    private static func applyMarks(to document: PDFDocument, highlights: [Highlight], excerpts: [TextAnchor]) {
-        // Remove the marks we drew last time; leave the PDF's own annotations alone.
-        for i in 0..<document.pageCount {
-            guard let page = document.page(at: i) else { continue }
-            for annotation in page.annotations where annotation.userName?.hasPrefix(markPrefix) == true {
-                page.removeAnnotation(annotation)
-            }
-        }
-        for highlight in highlights {
-            addMarks(for: highlight.anchor, in: document, type: .highlight,
-                     color: highlight.color.uiColor.withAlphaComponent(0.45))
-        }
-        for anchor in excerpts {
-            addMarks(for: anchor, in: document, type: .underline,
-                     color: MarkColor.blue.uiColor)
-        }
-    }
-
-    private static func addMarks(for anchor: TextAnchor, in document: PDFDocument,
-                                 type: PDFAnnotationSubtype, color: UIColor) {
-        guard let selection = anchor.selection(in: document) else { return }
-        for line in selection.selectionsByLine() {
-            for page in line.pages {
-                let bounds = line.bounds(for: page)
-                guard bounds.width > 0, bounds.height > 0 else { continue }
-                let annotation = PDFAnnotation(bounds: bounds, forType: type, withProperties: nil)
-                annotation.color = color
-                annotation.userName = "\(markPrefix).\(type.rawValue)"
-                page.addAnnotation(annotation)
-            }
-        }
-    }
-
     struct MarksSignature: Equatable {
         let highlights: [Highlight]
-        let excerpts: [TextAnchor]
+        let excerpts: [ExcerptMark]
     }
 
     // MARK: Coordinator
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate, PDFPageOverlayViewProvider {
         var session: ProjectSession
         var documentID: UUID?
         var marksSignature: MarksSignature?
+        var layout: PDFMarks.Layout = [:]
+        /// Overlay views PDFKit currently has on screen, by page index.
+        var overlays: [Int: MarkOverlayView] = [:]
         var lastRevealID: UUID?
         var lastClearToken = 0
         var suppressSelectionEvents = false
@@ -153,6 +129,41 @@ struct PDFKitView: UIViewRepresentable {
             guard !suppressSelectionEvents,
                   let view = note.object as? PDFView, let documentID else { return }
             session.selectionChanged(view.currentSelection, in: documentID)
+        }
+
+        @MainActor @objc func tapped(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? PDFView else { return }
+            let point = gesture.location(in: view)
+            guard let page = view.page(for: point, nearest: false), let document = view.document,
+                  let marks = layout[document.index(for: page)],
+                  let cardID = PDFMarks.excerptCardID(at: view.convert(point, to: page), in: marks)
+            else { return }
+            session.focusCard(cardID)
+        }
+
+        func refreshOverlays() {
+            for (index, overlay) in overlays { overlay.marks = layout[index] ?? [] }
+        }
+
+        // MARK: PDFPageOverlayViewProvider
+
+        func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
+            guard let index = view.document?.index(for: page) else { return nil }
+            let overlay = overlays[index] ?? MarkOverlayView(page: page)
+            overlay.marks = layout[index] ?? []
+            overlays[index] = overlay
+            return overlay
+        }
+
+        func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
+            guard let index = pdfView.document?.index(for: page),
+                  overlays[index] === overlayView else { return }
+            overlays[index] = nil
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+            true
         }
     }
 }

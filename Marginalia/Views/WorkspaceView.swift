@@ -80,6 +80,9 @@ struct WorkspaceView: View {
             session.pulsingCardID = nil
         }
         .onChange(of: mode) { _, _ in linkSource = nil }
+        .onChange(of: session.focusRequest) { _, request in
+            if let request { center(on: request.cardID) }
+        }
     }
 
     // MARK: Layers
@@ -271,6 +274,16 @@ struct WorkspaceView: View {
         }
         baseScale = scale
         baseOffset = offset
+        reportCenter()
+    }
+
+    /// Pans (keeping the zoom) so a card sits in the middle of the view.
+    private func center(on cardID: UUID) {
+        guard let card = session.card(cardID), viewSize.width > 0 else { return }
+        let newOffset = CGSize(width: viewSize.width / 2 - card.x * scale,
+                               height: viewSize.height / 2 - card.y * scale)
+        withAnimation(.easeInOut(duration: 0.35)) { offset = newOffset }
+        baseOffset = newOffset
         reportCenter()
     }
 

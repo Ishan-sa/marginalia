@@ -8,6 +8,12 @@ struct RevealRequest: Equatable {
     let anchor: TextAnchor
 }
 
+/// A request for the workspace to bring a card into view.
+struct FocusRequest: Equatable {
+    let id = UUID()
+    let cardID: UUID
+}
+
 /// Everything about one open project: which document is showing, the current
 /// text selection, and every edit to highlights and the workspace.
 @MainActor
@@ -23,6 +29,8 @@ final class ProjectSession {
     private(set) var currentSelection: PDFSelection?
     private(set) var selectionDocumentID: UUID?
     private(set) var revealRequest: RevealRequest?
+    /// Set when the workspace should pan to a card (tapped in the reader).
+    private(set) var focusRequest: FocusRequest?
     /// Bumped to ask the reader to clear its selection.
     private(set) var clearSelectionToken = 0
     /// Card that should briefly pulse (e.g. just created).
@@ -161,10 +169,20 @@ final class ProjectSession {
 
     func card(_ id: UUID) -> Card? { cards.first { $0.id == id } }
 
-    /// Excerpt anchors for one document, so the reader can mark text that is
-    /// already on the workspace.
-    func excerptAnchors(in documentID: UUID) -> [TextAnchor] {
-        cards.compactMap(\.anchor).filter { $0.documentID == documentID }
+    /// Excerpts taken from one document, so the reader can mark text that is
+    /// already on the workspace and tapping it can find the card.
+    func excerptMarks(in documentID: UUID) -> [ExcerptMark] {
+        cards.compactMap { card in
+            guard let anchor = card.anchor, anchor.documentID == documentID else { return nil }
+            return ExcerptMark(cardID: card.id, anchor: anchor)
+        }
+    }
+
+    /// Asks the workspace to bring a card into view and pulse it.
+    func focusCard(_ id: UUID) {
+        guard card(id) != nil else { return }
+        focusRequest = FocusRequest(cardID: id)
+        pulsingCardID = id
     }
 
     /// Near the middle of what she's looking at, nudged down until it no

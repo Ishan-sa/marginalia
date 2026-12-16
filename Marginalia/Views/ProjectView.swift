@@ -78,6 +78,12 @@ struct ProjectView: View {
                 }
             }
         }
+        .onChange(of: session.focusRequest) { _, request in
+            // The card can't be shown if the workspace is hidden.
+            if request != nil, layout == .document {
+                withAnimation(.easeInOut(duration: 0.2)) { layout = .split }
+            }
+        }
         .fileImporter(isPresented: $showingImporter,
                       allowedContentTypes: [.pdf],
                       allowsMultipleSelection: true) { result in

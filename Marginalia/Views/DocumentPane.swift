@@ -20,7 +20,7 @@ struct DocumentPane: View {
                            documentID: doc.id,
                            document: pdf,
                            highlights: session.highlights(in: doc.id),
-                           excerptAnchors: session.excerptAnchors(in: doc.id),
+                           excerpts: session.excerptMarks(in: doc.id),
                            revealRequest: session.revealRequest,
                            clearSelectionToken: session.clearSelectionToken)
                     .overlay(alignment: .bottom) {

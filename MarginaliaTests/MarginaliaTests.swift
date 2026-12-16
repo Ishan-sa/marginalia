@@ -90,7 +90,7 @@ final class MarginaliaTests: XCTestCase {
         XCTAssertEqual(card.anchor?.documentID, docID)
         XCTAssertEqual(card.text.lowercased(), "common carrier owes its passengers")
         XCTAssertNil(session.currentSelection, "selection clears after excerpting")
-        XCTAssertEqual(session.excerptAnchors(in: docID).count, 1)
+        XCTAssertEqual(session.excerptMarks(in: docID).map(\.cardID), [card.id])
 
         session.removeDocument(docID)
         let survivor = try XCTUnwrap(session.card(card.id))
@@ -230,5 +230,50 @@ final class UndoTests: XCTestCase {
         session.removeHighlight(id)
         session.undo()
         XCTAssertEqual(session.highlights(in: docID).map(\.id), [id])
+    }
+}
+
+@MainActor
+final class ExcerptMarkTests: XCTestCase {
+    func testTappingUnderlinedTextFindsItsCard() throws {
+        let doc = try XCTUnwrap(PDFDocument(data: SampleDocument.makePDF()))
+        let selection = try XCTUnwrap(doc.findString("open and obvious doctrine", withOptions: []).first)
+        let anchor = try XCTUnwrap(TextAnchor(selection: selection, documentID: UUID(), in: doc))
+        let cardID = UUID()
+        let layout = PDFMarks.layout(in: doc, highlights: [], excerpts: [ExcerptMark(cardID: cardID, anchor: anchor)])
+
+        let page = try XCTUnwrap(selection.pages.first)
+        let marks = try XCTUnwrap(layout[doc.index(for: page)])
+        let bounds = selection.bounds(for: page)
+        XCTAssertEqual(PDFMarks.excerptCardID(at: CGPoint(x: bounds.midX, y: bounds.midY), in: marks), cardID)
+        XCTAssertNil(PDFMarks.excerptCardID(at: CGPoint(x: bounds.midX, y: bounds.maxY + 60), in: marks),
+                     "text outside the excerpt isn't a hit")
+    }
+
+    func testMarksLeaveTheDocumentUnchanged() throws {
+        let doc = try XCTUnwrap(PDFDocument(data: SampleDocument.makePDF()))
+        let selection = try XCTUnwrap(doc.findString("Welcome", withOptions: []).first)
+        let anchor = try XCTUnwrap(TextAnchor(selection: selection, documentID: UUID(), in: doc))
+        let layout = PDFMarks.layout(in: doc,
+                                     highlights: [Highlight(anchor: anchor, color: .green, text: "Welcome")],
+                                     excerpts: [])
+        XCTAssertEqual(layout[0]?.map(\.kind), [.highlight(.green)])
+        for i in 0..<doc.pageCount {
+            XCTAssertTrue(doc.page(at: i)?.annotations.isEmpty ?? false, "no annotations written into the PDF")
+        }
+    }
+
+    func testFocusCardRequestsWorkspacePan() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = ProjectStore(rootURL: root)
+        let session = ProjectSession(store: store, project: store.createProject(named: "Focus"))
+        let note = session.addNote(text: "Holding")
+        session.focusCard(note.id)
+        XCTAssertEqual(session.focusRequest?.cardID, note.id)
+        XCTAssertEqual(session.pulsingCardID, note.id)
+
+        session.focusCard(UUID())
+        XCTAssertEqual(session.focusRequest?.cardID, note.id, "unknown cards are ignored")
     }
 }
