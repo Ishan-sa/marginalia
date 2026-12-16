@@ -31,6 +31,8 @@ struct ProjectView: View {
     @State private var showingImporter = false
     @State private var showingSearch = false
     @State private var importErrors: [String] = []
+    @State private var exported: ExportedFile?
+    @State private var exportError: String?
 
     init(store: ProjectStore, projectID: UUID) {
         let project = store.project(id: projectID) ?? Project(name: "Missing")
@@ -73,10 +75,30 @@ struct ProjectView: View {
                     Label("Layout", systemImage: layout.symbol)
                 }
 
+                Menu {
+                    Button { export(.outline) } label: {
+                        Label("Outline (Markdown)", systemImage: "list.bullet.rectangle")
+                    }
+                    Button { export(.workspacePDF) } label: {
+                        Label("Workspace (PDF)", systemImage: "doc.richtext")
+                    }
+                } label: {
+                    Label("Export", systemImage: "square.and.arrow.up")
+                }
+
                 Button { showingImporter = true } label: {
                     Label("Add PDF", systemImage: "doc.badge.plus")
                 }
             }
+        }
+        .sheet(item: $exported) { file in
+            ShareSheet(items: [file.url])
+        }
+        .alert("Couldn't export", isPresented: Binding(get: { exportError != nil },
+                                                      set: { if !$0 { exportError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
         }
         .onChange(of: session.focusRequest) { _, request in
             // The card can't be shown if the workspace is hidden.
@@ -99,6 +121,33 @@ struct ProjectView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(importErrors.joined(separator: "\n"))
+        }
+    }
+
+    private enum ExportKind { case outline, workspacePDF }
+
+    private func export(_ kind: ExportKind) {
+        let base = session.project.name
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined(separator: "-")
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Exports", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url: URL
+            switch kind {
+            case .outline:
+                url = folder.appendingPathComponent("\(base) – Outline.md")
+                try OutlineExporter.markdown(for: session).write(to: url, atomically: true, encoding: .utf8)
+            case .workspacePDF:
+                guard let data = WorkspaceExporter.pdf(for: session) else {
+                    exportError = "The workspace is empty."
+                    return
+                }
+                url = folder.appendingPathComponent("\(base) – Workspace.pdf")
+                try data.write(to: url, options: .atomic)
+            }
+            exported = ExportedFile(url: url)
+        } catch {
+            exportError = error.localizedDescription
         }
     }
 

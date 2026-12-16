@@ -7,6 +7,8 @@ struct CardView: View {
     let isLinkSource: Bool
     let isPulsing: Bool
     var isEditable = true
+    /// Plain text instead of a text field, for rendering into exports.
+    var isStatic = false
     let onCommitText: (String) -> Void
 
     @State private var draft: String = ""
@@ -72,12 +74,18 @@ struct CardView: View {
             }
             .font(.caption2.weight(.semibold))
             .foregroundStyle(.secondary)
-            TextField("Type a note…", text: $draft, axis: .vertical)
-                .font(.callout)
-                .lineLimit(1...20)
-                .focused($editing)
-                .disabled(!isEditable)
-                .onChange(of: draft) { _, new in onCommitText(new) }
+            if isStatic {
+                Text(card.text)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                TextField("Type a note…", text: $draft, axis: .vertical)
+                    .font(.callout)
+                    .lineLimit(1...20)
+                    .focused($editing)
+                    .disabled(!isEditable)
+                    .onChange(of: draft) { _, new in onCommitText(new) }
+            }
         }
     }
 }

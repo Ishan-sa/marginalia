@@ -440,7 +440,7 @@ private struct DotGrid: View {
     }
 }
 
-private struct LinksLayer: View {
+struct LinksLayer: View {
     let links: [CardLink]
     let positions: [UUID: CGPoint]
 
@@ -452,7 +452,9 @@ private struct LinksLayer: View {
                 path.move(to: a)
                 let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 - 30)
                 path.addQuadCurve(to: b, control: mid)
-                context.stroke(path, with: .color(.accentColor.opacity(0.65)),
+                // Named colour rather than .accentColor, so exports (which
+                // render outside the app's tint) match the screen.
+                context.stroke(path, with: .color(Color("AccentColor").opacity(0.65)),
                                style: StrokeStyle(lineWidth: 3, lineCap: .round))
             }
         }

@@ -277,3 +277,74 @@ final class ExcerptMarkTests: XCTestCase {
         XCTAssertEqual(session.focusRequest?.cardID, note.id, "unknown cards are ignored")
     }
 }
+
+@MainActor
+final class ExportTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUp() async throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MarginaliaExport-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+
+    func testClustersGroupConnectedCardsInReadingOrder() {
+        let top = Card(text: "Issue", x: 500, y: 100)
+        let left = Card(text: "Holding", x: 200, y: 400)
+        let right = Card(text: "Dissent", x: 800, y: 410)
+        let alone = Card(text: "Exam tip", x: 300, y: 900)
+        let links = [CardLink(from: top.id, to: right.id)]
+
+        let groups = OutlineExporter.clusters(cards: [alone, right, left, top], links: links)
+        XCTAssertEqual(groups.map { $0.map(\.text) }, [["Issue", "Dissent"], ["Holding"], ["Exam tip"]])
+    }
+
+    func testClustersKeepRowsLeftToRight() {
+        let a = Card(text: "A", x: 600, y: 300)
+        let b = Card(text: "B", x: 100, y: 330)
+        let groups = OutlineExporter.clusters(cards: [a, b], links: [CardLink(from: a.id, to: b.id)])
+        XCTAssertEqual(groups.first?.map(\.text), ["B", "A"])
+    }
+
+    func testOutlineCitesExcerptsAndListsHighlights() throws {
+        let store = ProjectStore(rootURL: tempRoot)
+        let project = store.createTutorialProject()
+        let session = ProjectSession(store: store, project: project)
+        let docID = try XCTUnwrap(project.documents.first?.id)
+        let pdf = try XCTUnwrap(session.pdfDocument(for: docID))
+
+        session.selectionChanged(try XCTUnwrap(pdf.findString("open and obvious doctrine", withOptions: []).first), in: docID)
+        session.excerptSelection()
+        // On page 2 this phrase breaks across lines, so the first exact match is the
+        // disposition on page 4.
+        session.selectionChanged(try XCTUnwrap(pdf.findString("summary judgment", withOptions: []).first), in: docID)
+        session.highlightSelection(.pink)
+
+        let md = OutlineExporter.markdown(for: session)
+        XCTAssertTrue(md.hasPrefix("# Getting Started\n"))
+        XCTAssertTrue(md.contains("> “open and obvious doctrine”\n> — *Harlow v. Brightwater Ferry Co.*, p. 3"), md)
+        XCTAssertTrue(md.contains("- Double-tap anywhere on the workspace"), "notes become bullets")
+        XCTAssertTrue(md.contains("## Highlights\n\n### Harlow v. Brightwater Ferry Co.\n\n- p. 4 (pink): summary judgment"), md)
+        XCTAssertFalse(md.contains("\n\n\n"), "no doubled blank lines")
+        XCTAssertTrue(md.contains("## Sources\n\n- Harlow v. Brightwater Ferry Co."))
+    }
+
+    func testWorkspacePDFIsOnePageCoveringTheCards() throws {
+        let store = ProjectStore(rootURL: tempRoot)
+        let session = ProjectSession(store: store, project: store.createProject(named: "Export"))
+        XCTAssertNil(WorkspaceExporter.pdf(for: session), "nothing to export from an empty workspace")
+
+        session.addNote(at: CGPoint(x: 300, y: 300), text: "Duty")
+        session.addNote(at: CGPoint(x: 1200, y: 900), text: "Breach")
+        let data = try XCTUnwrap(WorkspaceExporter.pdf(for: session))
+        let doc = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertEqual(doc.pageCount, 1)
+        let size = try XCTUnwrap(doc.page(at: 0)?.bounds(for: .mediaBox).size)
+        XCTAssertGreaterThan(size.width, 1100, "spans both cards")
+        XCTAssertLessThan(size.width, 1500, "cropped to the content, not the whole canvas")
+        XCTAssertTrue(doc.string?.contains("Breach") ?? false, "card text stays selectable in the PDF")
+    }
+}
