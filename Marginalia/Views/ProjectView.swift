@@ -1,0 +1,121 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+enum PaneLayout: String, CaseIterable, Identifiable {
+    case document, split, workspace
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .document: "doc.text"
+        case .split: "rectangle.split.2x1"
+        case .workspace: "rectangle.on.rectangle.angled"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .document: "Document Only"
+        case .split: "Side by Side"
+        case .workspace: "Workspace Only"
+        }
+    }
+}
+
+/// An open project: reader on the left, workspace on the right.
+struct ProjectView: View {
+    @State private var session: ProjectSession
+    @State private var layout: PaneLayout = .split
+    @State private var split: CGFloat = 0.5
+    @State private var splitAtDragStart: CGFloat?
+    @State private var showingImporter = false
+    @State private var showingSearch = false
+    @State private var importErrors: [String] = []
+
+    init(store: ProjectStore, projectID: UUID) {
+        let project = store.project(id: projectID) ?? Project(name: "Missing")
+        _session = State(initialValue: ProjectSession(store: store, project: project))
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                if layout != .workspace {
+                    DocumentPane(session: session, onImport: { showingImporter = true })
+                        .frame(width: layout == .split ? geo.size.width * split : geo.size.width)
+                }
+                if layout == .split {
+                    splitHandle(totalWidth: geo.size.width)
+                }
+                if layout != .document {
+                    WorkspaceView(session: session)
+                }
+            }
+        }
+        .navigationTitle(session.project.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button { showingSearch = true } label: {
+                    Label("Search", systemImage: "magnifyingglass")
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .popover(isPresented: $showingSearch) {
+                    SearchPanel(session: session) { showingSearch = false }
+                        .frame(minWidth: 380, minHeight: 480)
+                }
+
+                Menu {
+                    Picker("Layout", selection: $layout.animation(.easeInOut(duration: 0.2))) {
+                        ForEach(PaneLayout.allCases) { Label($0.title, systemImage: $0.symbol).tag($0) }
+                    }
+                } label: {
+                    Label("Layout", systemImage: layout.symbol)
+                }
+
+                Button { showingImporter = true } label: {
+                    Label("Add PDF", systemImage: "doc.badge.plus")
+                }
+            }
+        }
+        .fileImporter(isPresented: $showingImporter,
+                      allowedContentTypes: [.pdf],
+                      allowsMultipleSelection: true) { result in
+            switch result {
+            case .success(let urls):
+                importErrors = session.importDocuments(from: urls)
+            case .failure(let error):
+                importErrors = [error.localizedDescription]
+            }
+        }
+        .alert("Some files couldn't be added",
+               isPresented: Binding(get: { !importErrors.isEmpty }, set: { if !$0 { importErrors = [] } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(importErrors.joined(separator: "\n"))
+        }
+    }
+
+    private func splitHandle(totalWidth: CGFloat) -> some View {
+        ZStack {
+            Rectangle().fill(Color(uiColor: .separator)).frame(width: 1)
+            Capsule()
+                .fill(Color(uiColor: .tertiaryLabel))
+                .frame(width: 5, height: 44)
+        }
+        .frame(width: 14)
+        .frame(maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 1)
+                .onChanged { value in
+                    let start = splitAtDragStart ?? split
+                    if splitAtDragStart == nil { splitAtDragStart = split }
+                    split = (start + value.translation.width / totalWidth).clamped(to: 0.25...0.75)
+                }
+                .onEnded { _ in splitAtDragStart = nil }
+        )
+        .accessibilityLabel("Resize panes")
+    }
+}
