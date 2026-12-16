@@ -42,7 +42,8 @@ struct WorkspaceView: View {
                 canvas
                     .scaleEffect(scale, anchor: .topLeading)
                     .offset(offset)
-                InkCanvas(initialDrawing: session.project.workspace.drawing,
+                InkCanvas(drawing: session.project.workspace.drawing,
+                          drawingRevision: session.drawingRevision,
                           isActive: mode == .ink,
                           tool: inkTool,
                           scale: scale,
@@ -71,6 +72,7 @@ struct WorkspaceView: View {
         }
         .overlay(alignment: .top) { toolbar.padding(.top, 10) }
         .overlay(alignment: .bottomTrailing) { zoomControls.padding(14) }
+        .overlay(alignment: .bottomLeading) { undoControls.padding(14) }
         .overlay { emptyHint }
         .task(id: session.pulsingCardID) {
             guard session.pulsingCardID != nil else { return }
@@ -344,6 +346,25 @@ struct WorkspaceView: View {
             }
             .accessibilityLabel("Add Note")
             .help("Add a note")
+        }
+    }
+
+    private var undoControls: some View {
+        FloatingBar {
+            Button { session.undo() } label: {
+                Image(systemName: "arrow.uturn.backward")
+            }
+            .disabled(!session.canUndo)
+            .keyboardShortcut("z", modifiers: .command)
+            .accessibilityLabel("Undo")
+            .help("Undo (⌘Z)")
+            Button { session.redo() } label: {
+                Image(systemName: "arrow.uturn.forward")
+            }
+            .disabled(!session.canRedo)
+            .keyboardShortcut("z", modifiers: [.command, .shift])
+            .accessibilityLabel("Redo")
+            .help("Redo (⇧⌘Z)")
         }
     }
 

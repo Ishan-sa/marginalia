@@ -40,7 +40,9 @@ enum InkTool: String, CaseIterable, Identifiable {
 /// strokes are stored in workspace coordinates. It only takes touches while
 /// the workspace is in Ink mode.
 struct InkCanvas: UIViewRepresentable {
-    let initialDrawing: Data
+    let drawing: Data
+    /// Changes when the drawing was replaced elsewhere (undo/redo).
+    let drawingRevision: Int
     let isActive: Bool
     let tool: InkTool
     let scale: CGFloat
@@ -62,15 +64,20 @@ struct InkCanvas: UIViewRepresentable {
         canvas.maximumZoomScale = 4
         canvas.pinchGestureRecognizer?.isEnabled = false
         canvas.drawingPolicy = .anyInput
-        if let drawing = try? PKDrawing(data: initialDrawing) {
+        if let drawing = try? PKDrawing(data: drawing) {
             canvas.drawing = drawing
         }
+        context.coordinator.drawingRevision = drawingRevision
         canvas.delegate = context.coordinator
         return canvas
     }
 
     func updateUIView(_ canvas: PKCanvasView, context: Context) {
         context.coordinator.onChange = onChange
+        if context.coordinator.drawingRevision != drawingRevision {
+            context.coordinator.drawingRevision = drawingRevision
+            canvas.drawing = (try? PKDrawing(data: drawing)) ?? PKDrawing()
+        }
         canvas.isUserInteractionEnabled = isActive
         canvas.tool = tool.pkTool
 
@@ -88,6 +95,7 @@ struct InkCanvas: UIViewRepresentable {
 
     final class Coordinator: NSObject, PKCanvasViewDelegate {
         var onChange: (Data) -> Void
+        var drawingRevision = 0
         init(onChange: @escaping (Data) -> Void) { self.onChange = onChange }
 
         func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
