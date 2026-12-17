@@ -6,6 +6,9 @@
 #   scripts/marginalia dmg             build dist/Marginalia-<version>.dmg to share
 #   scripts/marginalia ipad            build and install on a connected iPad
 #   scripts/marginalia ipa             build dist/Marginalia-<version>.ipa for sideloading tools
+#   scripts/marginalia refresh         reinstall on the iPad if the 7-day signature is running out
+#   scripts/marginalia auto-refresh on|off|status
+#                                      let this Mac run "refresh" in the background
 #   scripts/marginalia teams           list the Apple signing teams Xcode knows about
 #   scripts/marginalia devices         list connected iPads
 #   scripts/marginalia test            run the test suite
@@ -255,6 +258,12 @@ cmd_devices() {
 
 cmd_ipad() {
   local team="${MARGINALIA_TEAM:-$(config_get team)}" device="${MARGINALIA_DEVICE:-}"
+  # A remembered iPad is used if it can be reached (cable or Wi-Fi).
+  if [[ -z "$device" ]]; then
+    local remembered
+    remembered="$(config_get device)"
+    if [[ -n "$remembered" ]] && list_ipads | cut -f1 | grep -qx "$remembered"; then device="$remembered"; fi
+  fi
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --team) team="$2"; shift 2 ;;
@@ -319,6 +328,8 @@ $(printf '%s\n' "$ipads" | cut -f1,2 | sed 's/^/  /')"
   step "Installing on the iPad"
   xcrun devicectl device install app --device "$device" "$app" >/dev/null || die "install failed. Is the iPad unlocked and connected?"
   ok "Installed"
+  config_set last_install "$(date +%s)"
+  config_set device "$device"
   if xcrun devicectl device process launch --device "$device" "$bundle" >/dev/null 2>&1; then
     ok "Launched"
   else
@@ -368,8 +379,78 @@ cmd_test() {
   ok "All tests passed"
 }
 
+# Free Apple IDs sign for 7 days. Reinstalling after 5 keeps a margin and
+# never loses projects (same bundle ID, installed over the old copy).
+REFRESH_AFTER_DAYS=5
+AGENT_LABEL="io.github.marginalia.refresh"
+AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
+REFRESH_LOG="$HOME/Library/Logs/Marginalia-refresh.log"
+
+cmd_refresh() {
+  local force=0
+  [[ "${1:-}" == "--force" ]] && force=1
+  local last now age
+  last="$(config_get last_install)"; now="$(date +%s)"
+  if [[ -n "$last" && $force == 0 ]]; then
+    age=$(( (now - last) / 86400 ))
+    if (( age < REFRESH_AFTER_DAYS )); then
+      say "$(date '+%Y-%m-%d %H:%M') Installed $age day(s) ago; nothing to do (renews after $REFRESH_AFTER_DAYS)."
+      return 0
+    fi
+  fi
+  [[ -n "$(config_get team)" ]] || die "run scripts/marginalia ipad once first, with the iPad connected by cable."
+  say "$(date '+%Y-%m-%d %H:%M') Renewing the iPad install"
+  cmd_ipad
+}
+
+cmd_auto_refresh() {
+  case "${1:-status}" in
+    on)
+      [[ -n "$(config_get team)" ]] || die "run scripts/marginalia ipad once first, with the iPad connected by cable."
+      mkdir -p "$(dirname "$AGENT_PLIST")" "$(dirname "$REFRESH_LOG")"
+      cat > "$AGENT_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$AGENT_LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>$ROOT/scripts/marginalia</string><string>refresh</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$REFRESH_LOG</string>
+  <key>StandardErrorPath</key><string>$REFRESH_LOG</string>
+</dict>
+</plist>
+PLIST
+      launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
+      ok "Auto-refresh is on: every 6 hours this Mac checks, and renews the iPad app once it's $REFRESH_AFTER_DAYS days old."
+      say "  The iPad needs to be on the same Wi-Fi (or plugged in) at some point each week, and this Mac awake."
+      say "  Log: $REFRESH_LOG"
+      ;;
+    off)
+      launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 || true
+      rm -f "$AGENT_PLIST"
+      ok "Auto-refresh is off."
+      ;;
+    status)
+      if launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; then ok "Auto-refresh is on"; else warn "Auto-refresh is off"; fi
+      local last
+      last="$(config_get last_install)"
+      if [[ -n "$last" ]]; then
+        say "  Last iPad install: $(date -r "$last" '+%Y-%m-%d %H:%M') ($(( ($(date +%s) - last) / 86400 )) days ago)"
+      fi
+      if [[ -f "$REFRESH_LOG" ]]; then say "  Recent log:"; tail -5 "$REFRESH_LOG" | sed 's/^/    /'; fi
+      ;;
+    *) die "use: scripts/marginalia auto-refresh on|off|status" ;;
+  esac
+}
+
 cmd_help() {
-  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-help}" in
@@ -378,6 +459,8 @@ case "${1:-help}" in
   dmg)     shift; cmd_dmg "$@" ;;
   ipad)    shift; cmd_ipad "$@" ;;
   ipa)     shift; cmd_ipa "$@" ;;
+  refresh) shift; cmd_refresh "$@" ;;
+  auto-refresh) shift; cmd_auto_refresh "$@" ;;
   teams)   shift; cmd_teams "$@" ;;
   devices) shift; cmd_devices "$@" ;;
   test)    shift; cmd_test "$@" ;;
