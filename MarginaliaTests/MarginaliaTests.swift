@@ -659,3 +659,37 @@ final class TextRecognitionTests: XCTestCase {
         XCTAssertNil(untouched)
     }
 }
+
+// MARK: - Folding
+
+@MainActor
+final class FoldTests: XCTestCase {
+    private func strip() throws -> DocumentStrip {
+        DocumentStrip(try XCTUnwrap(PDFDocument(data: SampleDocument.makePDF())))
+    }
+
+    func testOffsetsRunTopToBottomAcrossPages() throws {
+        let strip = try strip()
+        let height = strip.pageHeights[0]
+        XCTAssertEqual(strip.offset(of: DocPoint(page: 0, y: height)), 0, "top of the first page")
+        XCTAssertEqual(strip.offset(of: DocPoint(page: 1, y: height)), height, "top of the second page")
+        XCTAssertEqual(strip.offset(of: DocPoint(page: 1, y: 0)), height * 2, "bottom of the second page")
+    }
+
+    func testSlicesCoverWhatIsHiddenBetweenTheFingers() throws {
+        let strip = try strip()
+        let h = strip.pageHeights[0]
+        let slices = strip.slices(from: DocPoint(page: 0, y: 300), to: DocPoint(page: 2, y: 500))
+        XCTAssertEqual(slices.map(\.page), [0, 1, 2])
+        XCTAssertEqual(slices[0].from, 300)
+        XCTAssertEqual(slices[0].to, 0)
+        XCTAssertEqual(slices[1].from, h)
+        XCTAssertEqual(slices[2].from, h)
+        XCTAssertEqual(slices[2].to, 500)
+    }
+
+    func testOverlappingPanesHideNothing() throws {
+        let strip = try strip()
+        XCTAssertTrue(strip.slices(from: DocPoint(page: 2, y: 100), to: DocPoint(page: 1, y: 100)).isEmpty)
+    }
+}

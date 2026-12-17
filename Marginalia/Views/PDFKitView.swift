@@ -1,10 +1,13 @@
 import SwiftUI
 import PDFKit
 
-/// A one-off request to show a page.
+/// A one-off request to show a page, or to put an exact spot at the top or
+/// bottom edge of the reader.
 struct PageJump: Equatable {
     let id = UUID()
     let page: Int
+    var point: DocPoint?
+    var edge: VerticalEdge = .top
 }
 
 /// Wraps PDFKit's reader and keeps its highlight marks in step with the project.
@@ -21,14 +24,22 @@ struct PDFKitView: UIViewRepresentable {
     /// second pane of a split reader doesn't).
     var remembersPosition = true
     var onPageChange: ((Int) -> Void)?
-    /// Called with the page under the lower finger when she squeezes the
-    /// page vertically with two fingers.
-    var onCollapse: ((Int) -> Void)?
+    /// Called when she squeezes the page vertically with two fingers and
+    /// lets go with it pressed flat.
+    var onSqueeze: ((Squeeze) -> Void)?
+    /// Reports the spot at this edge of the reader as it scrolls (used by a
+    /// folded reader to keep the fold band in step).
+    var reportsEdge: VerticalEdge?
+    var onEdgeChange: ((DocPoint) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator(session: session) }
 
     func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = ReaderPDFView()
+        view.onResize = { [weak coordinator = context.coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            MainActor.assumeIsolated { coordinator.resized(view) }
+        }
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -68,7 +79,9 @@ struct PDFKitView: UIViewRepresentable {
         let coordinator = context.coordinator
         coordinator.session = session
         coordinator.onPageChange = onPageChange
-        coordinator.onCollapse = onCollapse
+        coordinator.onSqueeze = onSqueeze
+        coordinator.reportsEdge = reportsEdge
+        coordinator.onEdgeChange = onEdgeChange
 
         if view.document !== document {
             // Remember where she was in the old document before swapping.
@@ -95,12 +108,9 @@ struct PDFKitView: UIViewRepresentable {
 
         if let jump = pageJump, jump.id != coordinator.lastJumpID {
             coordinator.lastJumpID = jump.id
-            DispatchQueue.main.async {
-                if let page = document.page(at: min(max(jump.page, 0), document.pageCount - 1)) {
-                    view.go(to: page)
-                }
-            }
+            DispatchQueue.main.async { coordinator.perform(jump, in: view, attempts: 6) }
         }
+        coordinator.watchScrolling(view)
 
         if coordinator.lastClearToken != clearSelectionToken {
             coordinator.lastClearToken = clearSelectionToken
@@ -161,11 +171,15 @@ struct PDFKitView: UIViewRepresentable {
         var lastJumpID: UUID?
         var suppressSelectionEvents = false
         var onPageChange: ((Int) -> Void)?
-        var onCollapse: ((Int) -> Void)?
-        private var pinchIsVertical = false
-        private var pinchCollapsed = false
+        var onSqueeze: ((Squeeze) -> Void)?
+        var reportsEdge: VerticalEdge?
+        var onEdgeChange: ((DocPoint) -> Void)?
+        private var scrollObservation: NSKeyValueObservation?
+        private var lastReportedEdge: DocPoint?
+        private var squeezeOverlay: SqueezeOverlay?
+        private var squeezeTop: DocPoint?
+        private var squeezeBottom: DocPoint?
         private var pinchStartScale: CGFloat = 1
-        private var pinchLowerPoint: CGPoint = .zero
 
         init(session: ProjectSession) {
             self.session = session
@@ -193,31 +207,136 @@ struct PDFKitView: UIViewRepresentable {
             onPageChange?(document.index(for: page))
         }
 
-        /// A vertical two-finger squeeze splits the reader at the lower
-        /// finger. Sideways pinches stay ordinary zooming.
+        // MARK: Squeezing
+
+        /// A vertical two-finger squeeze folds the document: the text between
+        /// her fingers presses flat, and letting go folds it away between two
+        /// panes. Sideways pinches stay ordinary zooming.
         @MainActor @objc func pinched(_ gesture: UIPinchGestureRecognizer) {
-            guard let view = gesture.view as? PDFView, onCollapse != nil else { return }
+            guard let view = gesture.view as? PDFView, onSqueeze != nil else { return }
             switch gesture.state {
             case .began:
-                pinchCollapsed = false
-                pinchStartScale = view.scaleFactor
-                guard gesture.numberOfTouches >= 2 else { pinchIsVertical = false; return }
+                guard gesture.numberOfTouches >= 2 else { return }
                 let a = gesture.location(ofTouch: 0, in: view)
                 let b = gesture.location(ofTouch: 1, in: view)
-                pinchIsVertical = abs(a.y - b.y) > 1.5 * abs(a.x - b.x)
-                pinchLowerPoint = a.y > b.y ? a : b
+                // The pinch is only recognized once the fingers have moved;
+                // work back to where they first landed, which is the text
+                // she meant to fold between.
+                let centre = (a.y + b.y) / 2
+                let scale = max(gesture.scale, 0.2)
+                let startTop = centre + (min(a.y, b.y) - centre) / scale
+                let startBottom = centre + (max(a.y, b.y) - centre) / scale
+                guard abs(a.y - b.y) > 1.5 * abs(a.x - b.x), startBottom - startTop > 80,
+                      let top = Self.docPoint(at: startTop, in: view),
+                      let bottom = Self.docPoint(at: startBottom, in: view),
+                      let overlay = SqueezeOverlay(snapshotOf: view, topY: startTop, bottomY: startBottom)
+                else { return }
+                overlay.update(topY: min(a.y, b.y), bottomY: max(a.y, b.y))
+                pinchStartScale = view.scaleFactor
+                // Stop PDFKit zooming along with the squeeze.
+                if let zoom = Self.scrollView(in: view)?.pinchGestureRecognizer {
+                    zoom.isEnabled = false
+                    zoom.isEnabled = true
+                }
+                squeezeTop = top
+                squeezeBottom = bottom
+                squeezeOverlay = overlay
+                view.addSubview(overlay)
             case .changed:
-                guard pinchIsVertical, !pinchCollapsed, gesture.scale < 0.7,
-                      let document = view.document,
-                      let page = view.page(for: pinchLowerPoint, nearest: true) else { return }
-                pinchCollapsed = true
-                view.scaleFactor = pinchStartScale  // undo PDFKit's zoom from this pinch
-                onCollapse?(document.index(for: page))
-            case .ended, .cancelled:
-                if pinchCollapsed { view.scaleFactor = pinchStartScale }
+                guard let overlay = squeezeOverlay, gesture.numberOfTouches >= 2 else { return }
+                let a = gesture.location(ofTouch: 0, in: view).y
+                let b = gesture.location(ofTouch: 1, in: view).y
+                overlay.update(topY: min(a, b), bottomY: max(a, b))
+                if view.scaleFactor != pinchStartScale { view.scaleFactor = pinchStartScale }
+            case .ended, .cancelled, .failed:
+                guard let overlay = squeezeOverlay else { return }
+                squeezeOverlay = nil
+                if view.scaleFactor != pinchStartScale { view.scaleFactor = pinchStartScale }
+                if gesture.state == .ended, overlay.ratio < 0.6,
+                   let top = squeezeTop, let bottom = squeezeBottom {
+                    let height = min(max(overlay.topY, 120), view.bounds.height - 180)
+                    onSqueeze?(Squeeze(top: top, bottom: bottom, upperHeight: height))
+                    overlay.fadeAway()
+                } else {
+                    overlay.cancel()
+                }
             default:
                 break
             }
+        }
+
+        /// The document spot under a height in the reader.
+        static func docPoint(at y: CGFloat, in view: PDFView) -> DocPoint? {
+            let point = CGPoint(x: view.bounds.midX, y: y)
+            guard let document = view.document, let page = view.page(for: point, nearest: true) else { return nil }
+            let onPage = view.convert(point, to: page)
+            let height = page.bounds(for: view.displayBox).height
+            return DocPoint(page: document.index(for: page), y: min(max(onPage.y, 0), height))
+        }
+
+        static func scrollView(in view: UIView) -> UIScrollView? {
+            for sub in view.subviews {
+                if let scroll = sub as? UIScrollView { return scroll }
+                if let found = scrollView(in: sub) { return found }
+            }
+            return nil
+        }
+
+        // MARK: Jumping and edges
+
+        /// An exact jump made while the pane was still settling into its new
+        /// size; it is applied again if the size changes soon after.
+        private var settlingJump: (jump: PageJump, until: Date)?
+
+        @MainActor func resized(_ view: PDFView) {
+            guard let settling = settlingJump, settling.until > Date() else { settlingJump = nil; return }
+            perform(settling.jump, in: view, attempts: 0)
+        }
+
+        @MainActor func perform(_ jump: PageJump, in view: PDFView, attempts: Int) {
+            if jump.point != nil, settlingJump?.jump.id != jump.id {
+                settlingJump = (jump, Date().addingTimeInterval(0.8))
+            }
+            guard let document = view.document,
+                  let page = document.page(at: min(max(jump.page, 0), document.pageCount - 1)) else { return }
+            guard let point = jump.point else { view.go(to: page); return }
+            // A pane that was just created may not have its size yet.
+            guard view.bounds.height > 40, let scroll = Self.scrollView(in: view),
+                  let target = document.page(at: point.page) else {
+                if attempts > 0 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        self.perform(jump, in: view, attempts: attempts - 1)
+                    }
+                }
+                return
+            }
+            view.layoutIfNeeded()
+            let inView = view.convert(CGPoint(x: 0, y: point.y), from: target)
+            let edgeY: CGFloat = jump.edge == .top ? 0 : view.bounds.height
+            var offset = scroll.contentOffset
+            offset.y += inView.y - edgeY
+            let minY = -scroll.adjustedContentInset.top
+            let maxY = max(minY, scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            offset.y = min(max(offset.y, minY), maxY)
+            scroll.setContentOffset(offset, animated: false)
+            reportEdge(of: view)
+        }
+
+        @MainActor func watchScrolling(_ view: PDFView) {
+            guard reportsEdge != nil, scrollObservation == nil, let scroll = Self.scrollView(in: view) else { return }
+            scrollObservation = scroll.observe(\.contentOffset) { [weak self, weak view] _, _ in
+                guard let view else { return }
+                MainActor.assumeIsolated { self?.reportEdge(of: view) }
+            }
+        }
+
+        @MainActor private func reportEdge(of view: PDFView) {
+            guard let edge = reportsEdge, let onEdgeChange else { return }
+            let y: CGFloat = edge == .top ? 0 : view.bounds.height
+            guard let point = Self.docPoint(at: y, in: view) else { return }
+            if let last = lastReportedEdge, last.page == point.page, abs(last.y - point.y) < 1 { return }
+            lastReportedEdge = point
+            onEdgeChange(point)
         }
 
         func refreshOverlays() {
@@ -244,5 +363,19 @@ struct PDFKitView: UIViewRepresentable {
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
             true
         }
+    }
+}
+
+/// PDFView that says when its size changes, so an exact jump can be redone
+/// once a pane has its final height.
+final class ReaderPDFView: PDFView {
+    var onResize: (() -> Void)?
+    private var lastSize: CGSize = .zero
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.size != lastSize else { return }
+        lastSize = bounds.size
+        DispatchQueue.main.async { [weak self] in self?.onResize?() }
     }
 }

@@ -17,42 +17,59 @@ struct DocumentPane: View {
             tabBar
             Divider()
             if let doc = session.activeDocument, let pdf = session.pdfDocument(for: doc.id) {
-                VStack(spacing: 0) {
-                    PDFKitView(session: session,
-                               documentID: doc.id,
-                               document: pdf,
-                               highlights: session.highlights(in: doc.id),
-                               excerpts: session.excerptMarks(in: doc.id),
-                               revealRequest: session.revealRequest,
-                               clearSelectionToken: session.clearSelectionToken,
-                               onPageChange: { session.readingPosition[doc.id] = $0 },
-                               onCollapse: { page in openSplit(at: page) })
-                    if let split = activeSplit, let lower = session.pdfDocument(for: split.documentID) {
-                        PageStrip(document: lower,
-                                  currentPage: split.currentPage,
-                                  documents: session.project.documents,
-                                  selectedDocumentID: split.documentID,
-                                  onPickPage: { page in
-                                      self.split?.jump = PageJump(page: page)
-                                      self.split?.currentPage = page
-                                  },
-                                  onPickDocument: { id in
-                                      self.split = SplitReader(documentID: id, jump: PageJump(page: 0), currentPage: 0)
-                                  },
-                                  onClose: { withAnimation(.easeInOut(duration: 0.2)) { self.split = nil } })
+                GeometryReader { geometry in
+                    let fold = activeSplit?.fold
+                    VStack(spacing: 0) {
                         PDFKitView(session: session,
-                                   documentID: split.documentID,
-                                   document: lower,
-                                   highlights: session.highlights(in: split.documentID),
-                                   excerpts: session.excerptMarks(in: split.documentID),
-                                   revealRequest: nil,
+                                   documentID: doc.id,
+                                   document: pdf,
+                                   highlights: session.highlights(in: doc.id),
+                                   excerpts: session.excerptMarks(in: doc.id),
+                                   revealRequest: session.revealRequest,
                                    clearSelectionToken: session.clearSelectionToken,
-                                   pageJump: split.jump,
-                                   remembersPosition: false,
-                                   onPageChange: { page in
-                                       if self.split?.currentPage != page { self.split?.currentPage = page }
-                                   })
-                            .transition(.move(edge: .bottom))
+                                   pageJump: fold?.upperJump,
+                                   onPageChange: { session.readingPosition[doc.id] = $0 },
+                                   onSqueeze: { squeeze in foldReader(squeeze, in: doc.id) },
+                                   reportsEdge: fold == nil ? nil : .bottom,
+                                   onEdgeChange: { point in fold?.edges.top = point })
+                            .frame(height: fold.map { min($0.upperHeight, geometry.size.height - Self.foldHeight - 120) })
+                        if let split = activeSplit, let lower = session.pdfDocument(for: split.documentID) {
+                            if let fold = split.fold {
+                                FoldBand(document: lower, strip: DocumentStrip(lower), edges: fold.edges,
+                                         onUnfold: unfold)
+                                    .frame(height: Self.foldHeight)
+                            } else {
+                                PageStrip(document: lower,
+                                          currentPage: split.currentPage,
+                                          documents: session.project.documents,
+                                          selectedDocumentID: split.documentID,
+                                          onPickPage: { page in
+                                              self.split?.jump = PageJump(page: page)
+                                              self.split?.currentPage = page
+                                          },
+                                          onPickDocument: { id in
+                                              self.split = SplitReader(documentID: id, jump: PageJump(page: 0),
+                                                                       currentPage: 0)
+                                          },
+                                          onClose: { withAnimation(.easeInOut(duration: 0.2)) { self.split = nil } })
+                            }
+                            PDFKitView(session: session,
+                                       documentID: split.documentID,
+                                       document: lower,
+                                       highlights: session.highlights(in: split.documentID),
+                                       excerpts: session.excerptMarks(in: split.documentID),
+                                       revealRequest: nil,
+                                       clearSelectionToken: session.clearSelectionToken,
+                                       pageJump: split.jump,
+                                       remembersPosition: false,
+                                       onPageChange: { page in
+                                           if self.split?.currentPage != page { self.split?.currentPage = page }
+                                       },
+                                       reportsEdge: split.fold == nil ? nil : .top,
+                                       onEdgeChange: { point in split.fold?.edges.bottom = point })
+                                .id(split.fold == nil ? "split" : "fold")
+                                .transition(split.fold == nil ? .move(edge: .bottom) : .identity)
+                        }
                     }
                 }
                     .overlay(alignment: .bottom) {
@@ -99,6 +116,28 @@ struct DocumentPane: View {
     private var activeSplit: SplitReader? {
         guard let split, session.project.document(split.documentID) != nil else { return nil }
         return split
+    }
+
+    static let foldHeight: CGFloat = 56
+
+    /// Folds the document where she squeezed it: the passage above her top
+    /// finger stays in the upper pane, the passage below her lower finger
+    /// opens in the lower pane, and everything between is pressed into the
+    /// fold band.
+    private func foldReader(_ squeeze: Squeeze, in documentID: UUID) {
+        guard split == nil else { return }
+        let edges = FoldEdges(top: squeeze.top, bottom: squeeze.bottom)
+        split = SplitReader(
+            documentID: documentID,
+            jump: PageJump(page: squeeze.bottom.page, point: squeeze.bottom, edge: .top),
+            currentPage: squeeze.bottom.page,
+            fold: FoldState(upperHeight: squeeze.upperHeight,
+                            upperJump: PageJump(page: squeeze.top.page, point: squeeze.top, edge: .bottom),
+                            edges: edges))
+    }
+
+    private func unfold() {
+        withAnimation(.easeInOut(duration: 0.25)) { split = nil }
     }
 
     /// Splits the reader: this pane keeps its place, the lower pane opens at

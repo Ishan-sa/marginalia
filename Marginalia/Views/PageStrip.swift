@@ -6,6 +6,9 @@ struct SplitReader: Equatable {
     var documentID: UUID
     var jump: PageJump?
     var currentPage: Int
+    /// Set when the split came from squeezing the page: the panes then sit
+    /// either side of a fold instead of the page strip.
+    var fold: FoldState?
 }
 
 /// The band between the two panes of a split reader: the pages squeezed out
