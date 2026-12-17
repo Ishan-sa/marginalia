@@ -14,11 +14,17 @@ Built for law school reading (cases, statutes, articles), but it works for any P
 - **Projects**: one per class, case or assignment, holding any number of documents and one workspace.
 - **Import almost anything**: PDF, Word, PowerPoint, Excel, Pages, plain text, Markdown, RTF, HTML and
   photos of handouts. Everything is converted to PDF on import so the features below work the same for all of it.
+  Word and PowerPoint keep their layout on both iPad and Mac: fonts, colours, lists, tables, images, slides.
+- **Text recognition**: photos and scanned PDFs are read on the device, and their words are laid
+  invisibly over the page, so a scan can be highlighted, excerpted and searched like typed text.
 - **Reader**: PDFKit reader with document tabs; keeps your place in each document.
-- **Split reader**: squeeze the page vertically with two fingers (or tap the split button) to open a
-  second pane that scrolls on its own. A strip of page thumbnails between the panes stands in for the
-  pages you squeezed out; tap one to send the lower pane there. The lower pane can show a different
-  document, for comparing two cases.
+- **Squeeze to fold**: pinch two fingers together vertically and the text between them presses flat,
+  like closing an accordion. Let go and the document folds: the passage above stays in the top pane,
+  the passage below opens in the bottom pane at the line under your finger, and a pleated band between
+  them shows the hidden pages squashed, with their page numbers. Both panes scroll on their own and the
+  band follows; tap it to unfold.
+- **Split reader**: the split button opens a second pane with a strip of page thumbnails; tap one to
+  send the lower pane there, or show a different document to compare two cases.
 - **Highlights**: select text, pick one of five colours. A list per document lets you jump to or delete them.
 - **Search**: ⌘F or the magnifying glass searches every document in the project at once.
 
@@ -96,7 +102,10 @@ install an app that asks for it. So it's off by default.
 2. Run `xcodegen generate`, pick your paid team under *Signing & Capabilities*, and build.
 3. On each device: Marginalia › ⋯ › Settings › *iCloud Drive*. Projects move into iCloud and stay in sync.
 
-Edits made on two devices at the same moment aren't merged: the most recent save wins.
+If both devices change a project before they sync, the edits are merged rather than one copy
+overwriting the other: cards, highlights, links and documents are combined one by one, a card
+deleted on one device but edited on the other is kept, and ink from both is combined. Only when both
+devices changed the very same card does the device doing the merge win.
 
 ## Code map
 
@@ -108,22 +117,30 @@ Edits made on two devices at the same moment aren't merged: the most recent save
 | `Marginalia/Model/ProjectSession.swift` | Everything you can do inside an open project |
 | `Marginalia/Model/SearchEngine.swift` | Cross-document search |
 | `Marginalia/Model/DocumentConverter.swift` | Turns imports into PDF |
-| `Marginalia/Model/OfficeTextExtractor.swift`, `ZipArchive.swift` | Reads .docx/.pptx text without dependencies |
+| `Marginalia/Model/WordHTMLConverter.swift` | Lays out .docx files from their XML (used on the Mac) |
+| `Marginalia/Model/PowerPointRenderer.swift` | Draws .pptx slides from their XML (used on the Mac) |
+| `Marginalia/Model/XMLTree.swift`, `ZipArchive.swift` | Reads Office files without dependencies |
+| `Marginalia/Model/OfficeTextExtractor.swift` | Last-resort plain text from .docx/.pptx |
+| `Marginalia/Model/TextRecognizer.swift` | Text recognition for photos and scans |
+| `Marginalia/Model/ProjectMerge.swift` | Merges edits made on two devices |
+| `Marginalia/Views/Squeeze.swift` | The squeeze gesture and the fold band |
 | `Marginalia/Model/OutlineExporter.swift` | Markdown outline export |
 | `Marginalia/Model/StorageSettings.swift` | Local vs iCloud Drive storage |
 | `Marginalia/Views/` | SwiftUI screens; PDFKit and PencilKit wrappers |
 
 ## Known limits
 
-- **Split reader, not a true squeeze**: the two-finger squeeze opens a second pane rather than
-  visually compressing the pages in between.
-- **Office files on the Mac** are imported as text (headings, bold, italics, bullets, slide text);
-  images, tables and layout are dropped. On iPad, Word, PowerPoint, Excel and iWork files keep their
-  layout. Old `.doc`/`.ppt` and Excel/iWork files can only be imported on iPad.
-- **Photos of handouts** aren't run through text recognition yet, so they can be read but not
-  highlighted, searched or excerpted.
-- **iCloud sync** has been tested on the file-handling side only; live sync between two devices needs
-  a paid developer account to try.
+- **Squeezing is a touch gesture**: on the Mac, use the split button instead. When you squeeze near
+  the very top of a document there's nothing above to scroll into view, so the fold starts a little
+  lower than your top finger.
+- **Office files on the Mac**: Word and PowerPoint are laid out by Marginalia itself, which covers
+  ordinary documents, briefs and lecture slides well but isn't pixel-identical to Office (charts,
+  SmartArt, text effects and embedded fonts are simplified). Old `.doc`/`.ppt` and Excel/iWork files
+  can only be imported on iPad.
+- **Text recognition** is as good as the photo: handwriting and very skewed or blurry pages may come
+  out with gaps.
+- **iCloud sync** is tested with two simulated devices sharing a folder; live sync between two real
+  devices needs a paid developer account to try.
 
 ## License
 
