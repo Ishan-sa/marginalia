@@ -33,6 +33,10 @@ final class ProjectStore {
     /// Bumped for a project when a newer copy arrived from another device.
     private(set) var externalChanges: [UUID: Int] = [:]
 
+    /// The copy of each project last read from or written to disk: the
+    /// common ancestor when merging edits made on two devices.
+    @ObservationIgnored private var base: [UUID: Project] = [:]
+
     @ObservationIgnored private var pendingSaves: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private let fm = FileManager.default
     @ObservationIgnored private var cloudQuery: NSMetadataQuery?
@@ -72,6 +76,7 @@ final class ProjectStore {
     func loadAll() {
         let folders = (try? fm.contentsOfDirectory(at: rootURL, includingPropertiesForKeys: nil)) ?? []
         projects = folders.compactMap { readManifest(at: $0.appendingPathComponent("project.json")) }
+        base = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
     }
 
     private func readManifest(at url: URL) -> Project? {
@@ -86,19 +91,46 @@ final class ProjectStore {
         return try? decoder.decode(Project.self, from: data)
     }
 
-    /// Re-reads one project from disk, e.g. after another device changed it.
-    /// Ignored while a local save is pending, so unsaved edits aren't lost.
+    /// Re-reads one project from disk after another device changed it. If
+    /// this device has edits of its own since the last save, the two copies
+    /// are merged so neither device's work is lost.
     func reloadFromDisk(_ projectID: UUID) {
-        guard pendingSaves[projectID] == nil,
-              let fresh = readManifest(at: manifestURL(for: projectID)) else { return }
-        if let i = projects.firstIndex(where: { $0.id == projectID }) {
-            // Our own write echoing back changes nothing.
-            guard projects[i] != fresh else { return }
-            projects[i] = fresh
-        } else {
+        resolveConflicts(projectID)
+        guard let fresh = readManifest(at: manifestURL(for: projectID)) else { return }
+        // Our own write echoing back changes nothing.
+        guard fresh != base[projectID] else { return }
+        let ancestor = base[projectID]
+        base[projectID] = fresh
+
+        guard let i = projects.firstIndex(where: { $0.id == projectID }) else {
             projects.append(fresh)
+            externalChanges[projectID, default: 0] += 1
+            return
         }
+        let local = projects[i]
+        let hasLocalEdits = pendingSaves[projectID] != nil || (ancestor != nil && local != ancestor)
+        let updated = hasLocalEdits ? ProjectMerge.merge(base: ancestor, local: local, remote: fresh) : fresh
+        guard updated != local else { return }
+        projects[i] = updated
+        if hasLocalEdits { scheduleSave(projectID) }
         externalChanges[projectID, default: 0] += 1
+    }
+
+    /// When two devices saved the same project while out of touch, iCloud
+    /// keeps both copies and flags a conflict. Fold every conflicting copy
+    /// into the current file and mark the conflict resolved.
+    private func resolveConflicts(_ projectID: UUID) {
+        let url = manifestURL(for: projectID)
+        guard let versions = NSFileVersion.unresolvedConflictVersionsOfItem(at: url), !versions.isEmpty,
+              var current = readManifest(at: url) else { return }
+        for version in versions {
+            if let other = readManifest(at: version.url) {
+                current = ProjectMerge.merge(base: base[projectID], local: current, remote: other)
+            }
+        }
+        guard (try? write(current, recordingBase: false)) != nil else { return }
+        for version in versions { version.isResolved = true }
+        try? NSFileVersion.removeOtherVersionsOfItem(at: url)
     }
 
     func project(id: UUID) -> Project? {
@@ -199,7 +231,7 @@ final class ProjectStore {
         pendingSaves.removeAll()
     }
 
-    func write(_ project: Project) throws {
+    func write(_ project: Project, recordingBase: Bool = true) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -213,6 +245,7 @@ final class ProjectStore {
             do { try data.write(to: url, options: .atomic) } catch { writeError = error }
         }
         if let error = coordinationError ?? writeError { throw error }
+        if recordingBase { base[project.id] = project }
     }
 
     // MARK: Changing where projects live

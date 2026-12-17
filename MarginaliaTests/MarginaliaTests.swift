@@ -1,5 +1,6 @@
 import XCTest
 import PDFKit
+import PencilKit
 @testable import Marginalia
 
 @MainActor
@@ -583,6 +584,127 @@ final class SyncTests: XCTestCase {
         store.reloadFromDisk(project.id)
         XCTAssertEqual(store.project(id: project.id)?.workspace.cards.count, 1, "unsaved edit isn't overwritten")
         XCTAssertNil(store.externalChanges[project.id])
+    }
+
+    // MARK: Two devices editing at once
+
+    /// An iPad and a Mac sharing one synced folder, both with the project
+    /// open.
+    private func twoDevices(_ name: String) throws -> (ipad: ProjectStore, mac: ProjectStore, id: UUID) {
+        let root = base.appendingPathComponent(name)
+        let ipad = ProjectStore(rootURL: root)
+        var project = ipad.createProject(named: "Torts")
+        project.workspace.cards = [Card(text: "Duty", x: 100, y: 100), Card(text: "Breach", x: 400, y: 100)]
+        ipad.update(project)
+        ipad.flushAll()
+        return (ipad, ProjectStore(rootURL: root), project.id)
+    }
+
+    func testEditsMadeOnBothDevicesAtOnceAreBothKept() throws {
+        let (ipad, mac, id) = try twoDevices("Both")
+
+        // The Mac adds a note and saves.
+        var onMac = try XCTUnwrap(mac.project(id: id))
+        onMac.workspace.cards.append(Card(text: "From the Mac", x: 700, y: 300))
+        mac.update(onMac)
+        mac.flushAll()
+
+        // Meanwhile the iPad moves a card; its save hasn't gone out yet.
+        var onIPad = try XCTUnwrap(ipad.project(id: id))
+        onIPad.workspace.cards[0].x = 900
+        ipad.update(onIPad)
+
+        ipad.reloadFromDisk(id)
+        let merged = try XCTUnwrap(ipad.project(id: id))
+        XCTAssertEqual(Set(merged.workspace.cards.map(\.text)), ["Duty", "Breach", "From the Mac"])
+        XCTAssertEqual(merged.workspace.cards.first { $0.text == "Duty" }?.x, 900, "the iPad's move survives")
+
+        // The iPad saves the merge; the Mac picks it up.
+        ipad.flushAll()
+        mac.reloadFromDisk(id)
+        let onMacNow = try XCTUnwrap(mac.project(id: id))
+        XCTAssertEqual(Set(onMacNow.workspace.cards.map(\.text)), ["Duty", "Breach", "From the Mac"])
+        XCTAssertEqual(onMacNow.workspace.cards.first { $0.text == "Duty" }?.x, 900)
+    }
+
+    func testDeletionOnOneDeviceReachesTheOther() throws {
+        let (ipad, mac, id) = try twoDevices("Delete")
+        var onMac = try XCTUnwrap(mac.project(id: id))
+        onMac.workspace.cards.removeAll { $0.text == "Breach" }
+        mac.update(onMac)
+        mac.flushAll()
+
+        // The iPad is also editing, a different card.
+        var onIPad = try XCTUnwrap(ipad.project(id: id))
+        onIPad.workspace.cards[0].text = "Duty of care"
+        ipad.update(onIPad)
+
+        ipad.reloadFromDisk(id)
+        XCTAssertEqual(ipad.project(id: id)?.workspace.cards.map(\.text), ["Duty of care"])
+    }
+
+    func testCardEditedOnOneDeviceAndDeletedOnTheOtherIsKept() throws {
+        let (ipad, mac, id) = try twoDevices("EditDelete")
+        var onMac = try XCTUnwrap(mac.project(id: id))
+        onMac.workspace.cards.removeAll { $0.text == "Breach" }
+        mac.update(onMac)
+        mac.flushAll()
+
+        var onIPad = try XCTUnwrap(ipad.project(id: id))
+        onIPad.workspace.cards[1].text = "Breach: standard of care"
+        ipad.update(onIPad)
+
+        ipad.reloadFromDisk(id)
+        XCTAssertEqual(ipad.project(id: id)?.workspace.cards.map(\.text), ["Duty", "Breach: standard of care"],
+                       "her edit isn't thrown away")
+    }
+
+    func testRenameOnOneDeviceAndHighlightsOnTheOtherMerge() throws {
+        let (ipad, mac, id) = try twoDevices("Rename")
+        var onMac = try XCTUnwrap(mac.project(id: id))
+        onMac.name = "Torts II"
+        mac.update(onMac)
+        mac.flushAll()
+
+        var onIPad = try XCTUnwrap(ipad.project(id: id))
+        let anchor = TextAnchor(documentID: UUID(), ranges: [PageRange(pageIndex: 0, location: 0, length: 4)])
+        onIPad.highlights.append(Highlight(anchor: anchor, color: .green, text: "Duty"))
+        ipad.update(onIPad)
+
+        ipad.reloadFromDisk(id)
+        let merged = try XCTUnwrap(ipad.project(id: id))
+        XCTAssertEqual(merged.name, "Torts II")
+        XCTAssertEqual(merged.highlights.map(\.text), ["Duty"])
+    }
+
+    func testLinksToADeletedCardAreDropped() {
+        let a = Card(text: "A", x: 0, y: 0), b = Card(text: "B", x: 0, y: 0)
+        var base = Project(name: "P")
+        base.workspace.cards = [a, b]
+        var local = base
+        local.workspace.links = [CardLink(from: a.id, to: b.id)]
+        var remote = base
+        remote.workspace.cards = [a]
+        let merged = ProjectMerge.merge(base: base, local: local, remote: remote)
+        XCTAssertEqual(merged.workspace.cards.map(\.text), ["A"])
+        XCTAssertTrue(merged.workspace.links.isEmpty)
+    }
+
+    func testInkFromBothDevicesIsCombined() {
+        func stroke(at x: CGFloat) -> PKStroke {
+            let points = (0..<5).map { i in
+                PKStrokePoint(location: CGPoint(x: x + CGFloat(i) * 10, y: 50), timeOffset: Double(i) * 0.01,
+                              size: CGSize(width: 4, height: 4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+            }
+            return PKStroke(ink: PKInk(.pen, color: .black), path: PKStrokePath(controlPoints: points, creationDate: Date()))
+        }
+        let base = PKDrawing(strokes: [stroke(at: 0)])
+        let local = PKDrawing(strokes: [stroke(at: 0), stroke(at: 200)])
+        let remote = PKDrawing(strokes: [stroke(at: 0), stroke(at: 400)])
+        let merged = try? PKDrawing(data: ProjectMerge.mergeDrawing(base: base.dataRepresentation(),
+                                                                   local: local.dataRepresentation(),
+                                                                   remote: remote.dataRepresentation()))
+        XCTAssertEqual(merged?.strokes.count, 3)
     }
 
     func testStorageDefaultsToLocal() async {
