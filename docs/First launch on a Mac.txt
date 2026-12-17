@@ -1,0 +1,25 @@
+Marginalia: first launch on a Mac
+=================================
+
+1. Drag Marginalia into the Applications folder (in this window).
+2. Open Applications and double-click Marginalia.
+
+macOS will say it can't check Marginalia for malicious software. That's
+because the app isn't distributed through Apple's paid developer program,
+not because anything is wrong with it. You only have to allow it once:
+
+3. Click Done (not Move to Trash).
+4. Open System Settings › Privacy & Security.
+5. Scroll down to the message about Marginalia and click Open Anyway.
+6. Enter your Mac password, then click Open Anyway again.
+
+From then on it opens like any other app.
+
+Prefer Terminal? This does the same as steps 3–6:
+
+    xattr -dr com.apple.quarantine /Applications/Marginalia.app
+
+Your projects are kept on this Mac, in Marginalia's own folder. Updating
+the app (replacing it in Applications with a newer copy) keeps them.
+
+Source code, help and updates: see the README in the project's repository.

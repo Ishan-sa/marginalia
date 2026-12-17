@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+# Marginalia setup tool. Builds and installs the app on a Mac and an iPad.
+#
+#   scripts/marginalia doctor          check this Mac is ready, say what's missing
+#   scripts/marginalia mac [--install] build the Mac app (and copy it to Applications)
+#   scripts/marginalia dmg             build dist/Marginalia-<version>.dmg to share
+#   scripts/marginalia ipad            build and install on a connected iPad
+#   scripts/marginalia ipa             build dist/Marginalia-<version>.ipa for sideloading tools
+#   scripts/marginalia teams           list the Apple signing teams Xcode knows about
+#   scripts/marginalia devices         list connected iPads
+#   scripts/marginalia test            run the test suite
+#
+# Written to be run by a person or by an AI coding agent: every failure says
+# what to do next. See AGENTS.md for the full guided setup.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+BUILD="$ROOT/build"
+DIST="$ROOT/dist"
+LOCAL_CONFIG="$ROOT/.marginalia-local"
+VERSION="$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)"
+DEFAULT_BUNDLE_ID="com.ishansachdeva.marginalia"
+
+if [[ -t 1 ]]; then
+  BOLD=$'\033[1m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; RESET=$'\033[0m'
+else
+  BOLD=""; GREEN=""; YELLOW=""; RED=""; RESET=""
+fi
+
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n%s==> %s%s\n' "$BOLD" "$*" "$RESET"; }
+ok()   { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
+warn() { printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
+bad()  { printf '  %s✗%s %s\n' "$RED" "$RESET" "$*"; }
+die()  { printf '\n%sError:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+
+# Remembered choices (team, bundle ID, device) live in .marginalia-local,
+# which git ignores.
+config_get() { [[ -f "$LOCAL_CONFIG" ]] && sed -n "s/^$1=//p" "$LOCAL_CONFIG" | tail -1 || true; }
+config_set() {
+  touch "$LOCAL_CONFIG"
+  grep -v "^$1=" "$LOCAL_CONFIG" > "$LOCAL_CONFIG.tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "$LOCAL_CONFIG.tmp"
+  mv "$LOCAL_CONFIG.tmp" "$LOCAL_CONFIG"
+}
+
+# Runs xcodebuild quietly, keeping the full log for when it fails.
+run_xcodebuild() {
+  local log="$1"; shift
+  mkdir -p "$(dirname "$log")"
+  if ! xcodebuild "$@" > "$log" 2>&1; then
+    say ""
+    grep -E "error:|Error |failed|requires a development team|No profiles|not available" "$log" | sort -u | head -20 >&2 || true
+    die "the build failed. Full log: $log
+  If the log mentions missing components or a license, run: sudo xcodebuild -runFirstLaunch"
+  fi
+}
+
+# MARK: - Checks
+
+has_xcode() {
+  local dir
+  dir="$(xcode-select -p 2>/dev/null || true)"
+  [[ "$dir" == *".app/Contents/Developer" ]] && xcodebuild -version >/dev/null 2>&1
+}
+
+require_xcode() {
+  has_xcode || die "Xcode isn't installed or selected.
+  1. Install Xcode from the Mac App Store (free, large download).
+  2. Open it once and let it finish installing components.
+  3. If it's installed but not selected: sudo xcode-select -s /Applications/Xcode.app"
+}
+
+require_ios_platform() {
+  xcodebuild -showsdks 2>/dev/null | grep -q -- "-sdk iphoneos" || die "Xcode's iOS platform isn't installed.
+  Run: xcodebuild -downloadPlatform iOS
+  (or Xcode › Settings › Components › iOS)"
+}
+
+generate_project() {
+  command -v xcodegen >/dev/null 2>&1 || die "XcodeGen isn't installed. It generates the Xcode project from project.yml.
+  With Homebrew: brew install xcodegen
+  Without Homebrew: https://github.com/yonaskolb/XcodeGen#installing"
+  xcodegen generate --quiet
+}
+
+# Signing teams Xcode knows about: "TEAMID<TAB>Name<TAB>free|paid".
+list_teams() {
+  /usr/bin/python3 - <<'PY' 2>/dev/null || true
+import plistlib, os, subprocess, re
+seen = {}
+path = os.path.expanduser("~/Library/Preferences/com.apple.dt.Xcode.plist")
+def walk(node):
+    if isinstance(node, dict):
+        if "teamID" in node:
+            tid = str(node["teamID"])
+            free = node.get("isFreeProvisioningTeam", False)
+            name = node.get("teamName") or node.get("name") or ""
+            seen.setdefault(tid, (name, "free" if free else "paid"))
+        for v in node.values(): walk(v)
+    elif isinstance(node, list):
+        for v in node: walk(v)
+try:
+    with open(path, "rb") as f:
+        walk(plistlib.load(f))
+except Exception:
+    pass
+# Development certificates name their team in the OU field.
+try:
+    pem = subprocess.run(["security", "find-certificate", "-a", "-c", "Apple Development", "-p"],
+                         capture_output=True, text=True).stdout
+    for cert in re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem, re.S):
+        subject = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "multiline"],
+                                 input=cert, capture_output=True, text=True).stdout
+        ou = re.search(r"organizationalUnitName\s*=\s*(\S+)", subject)
+        cn = re.search(r"commonName\s*=\s*(.+)", subject)
+        if ou:
+            seen.setdefault(ou.group(1), (cn.group(1).strip() if cn else "", "unknown"))
+except Exception:
+    pass
+for tid, (name, kind) in seen.items():
+    print(f"{tid}\t{name}\t{kind}")
+PY
+}
+
+# Connected iPads: "UDID<TAB>Name<TAB>state<TAB>developerMode".
+list_ipads() {
+  local json
+  json="$(mktemp)"
+  xcrun devicectl list devices --json-output "$json" >/dev/null 2>&1 || { rm -f "$json"; return 0; }
+  /usr/bin/python3 - "$json" <<'PY' 2>/dev/null || true
+import json, sys
+data = json.load(open(sys.argv[1]))
+for d in data.get("result", {}).get("devices", []):
+    hw, conn, props = d.get("hardwareProperties", {}), d.get("connectionProperties", {}), d.get("deviceProperties", {})
+    if hw.get("deviceType") != "iPad":
+        continue
+    print("\t".join([hw.get("udid") or d.get("identifier", ""), props.get("name", "iPad"),
+                     conn.get("tunnelState", "unknown"), str(props.get("developerModeStatus", "unknown"))]))
+PY
+  rm -f "$json"
+}
+
+# MARK: - Commands
+
+cmd_doctor() {
+  local ready=1
+  step "Checking this Mac"
+  ok "macOS $(sw_vers -productVersion) on $(uname -m)"
+
+  if has_xcode; then
+    ok "$(xcodebuild -version | head -1) at $(xcode-select -p | sed 's|/Contents/Developer||')"
+    if ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
+      warn "Xcode may have unfinished first-launch tasks; if a build fails, run: sudo xcodebuild -runFirstLaunch"
+    fi
+    if xcodebuild -showsdks 2>/dev/null | grep -q -- "-sdk iphoneos"; then ok "iOS platform installed (needed for iPad)"
+    else warn "iOS platform missing (only needed for iPad): xcodebuild -downloadPlatform iOS"; fi
+  else
+    bad "Xcode not installed: get it free from the Mac App Store, open it once"; ready=0
+  fi
+
+  if command -v xcodegen >/dev/null 2>&1; then ok "XcodeGen $(xcodegen --version 2>/dev/null | awk '{print $NF}')"
+  elif command -v brew >/dev/null 2>&1; then bad "XcodeGen missing: brew install xcodegen"; ready=0
+  else bad "XcodeGen missing: install Homebrew (https://brew.sh) then brew install xcodegen"; ready=0; fi
+
+  step "For installing on an iPad"
+  local teams
+  teams="$(list_teams)"
+  if [[ -n "$teams" ]]; then
+    while IFS=$'\t' read -r id name kind; do ok "Signing team $id  $name ($kind)"; done <<< "$teams"
+  else
+    warn "No Apple ID in Xcode yet: Xcode › Settings › Accounts › + › Apple ID (a free one works)"
+  fi
+  local ipads
+  ipads="$(list_ipads)"
+  if [[ -n "$ipads" ]]; then
+    while IFS=$'\t' read -r udid name state devmode; do
+      ok "iPad \"$name\" ($udid), $state, Developer Mode: $devmode"
+    done <<< "$ipads"
+  else
+    warn "No iPad found: connect it with a cable, unlock it and tap Trust"
+  fi
+
+  step "Result"
+  if [[ $ready == 1 ]]; then
+    say "  Ready to build. Next: scripts/marginalia mac --install   and/or   scripts/marginalia ipad"
+  else
+    say "  Fix the items marked ✗ above, then run scripts/marginalia doctor again."
+  fi
+}
+
+mac_app_path() { echo "$BUILD/mac/Build/Products/Release-maccatalyst/Marginalia.app"; }
+
+cmd_mac() {
+  local install=0
+  [[ "${1:-}" == "--install" ]] && install=1
+  require_xcode
+  generate_project
+  step "Building Marginalia $VERSION for Mac (Apple silicon and Intel)"
+  run_xcodebuild "$BUILD/logs/mac.log" \
+    -project Marginalia.xcodeproj -scheme Marginalia -configuration Release \
+    -destination 'generic/platform=macOS,variant=Mac Catalyst' \
+    -derivedDataPath "$BUILD/mac" \
+    ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+    CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
+    CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+    build
+  local app
+  app="$(mac_app_path)"
+  ok "Built $app"
+
+  if [[ $install == 1 ]]; then
+    local target="/Applications"
+    [[ -w "$target" ]] || target="$HOME/Applications"
+    mkdir -p "$target"
+    rm -rf "$target/Marginalia.app"
+    ditto "$app" "$target/Marginalia.app"
+    ok "Installed to $target/Marginalia.app"
+    say "  Open it from Launchpad or Spotlight. Built on this Mac, it opens without any security prompt."
+  fi
+}
+
+cmd_dmg() {
+  cmd_mac
+  step "Packaging the disk image"
+  local stage="$BUILD/dmg-stage" dmg="$DIST/Marginalia-$VERSION.dmg"
+  rm -rf "$stage"; mkdir -p "$stage" "$DIST"
+  ditto "$(mac_app_path)" "$stage/Marginalia.app"
+  ln -s /Applications "$stage/Applications"
+  cp "$ROOT/docs/First launch on a Mac.txt" "$stage/"
+  rm -f "$dmg"
+  hdiutil create -quiet -volname "Marginalia $VERSION" -srcfolder "$stage" -fs HFS+ -format UDZO "$dmg"
+  ok "Created $dmg ($(du -h "$dmg" | cut -f1 | tr -d ' '))"
+  say "  Not signed by a registered Apple developer, so macOS asks once before the first launch."
+  say "  The steps are in \"First launch on a Mac.txt\" inside the disk image."
+}
+
+cmd_teams() {
+  local teams
+  teams="$(list_teams)"
+  [[ -n "$teams" ]] || die "Xcode doesn't know any Apple ID yet. Open Xcode › Settings › Accounts, click +, and sign in with an Apple ID (a free one works)."
+  printf '%s\n' "$teams" | while IFS=$'\t' read -r id name kind; do printf '%s  %s (%s)\n' "$id" "$name" "$kind"; done
+}
+
+cmd_devices() {
+  local ipads
+  ipads="$(list_ipads)"
+  [[ -n "$ipads" ]] || die "No iPad found. Connect it with a cable, unlock it, and tap Trust on the iPad."
+  printf '%s\n' "$ipads" | while IFS=$'\t' read -r udid name state devmode; do
+    printf '%s  %s (%s, Developer Mode: %s)\n' "$udid" "$name" "$state" "$devmode"
+  done
+}
+
+cmd_ipad() {
+  local team="${MARGINALIA_TEAM:-$(config_get team)}" device="${MARGINALIA_DEVICE:-}"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --team) team="$2"; shift 2 ;;
+      --device) device="$2"; shift 2 ;;
+      *) die "unknown option $1 (use --team TEAMID, --device UDID)" ;;
+    esac
+  done
+  require_xcode
+  require_ios_platform
+
+  # Which team signs the app.
+  if [[ -z "$team" ]]; then
+    local teams count
+    teams="$(list_teams)"
+    count="$(printf '%s' "$teams" | grep -c . || true)"
+    if [[ "$count" == 1 ]]; then team="$(printf '%s' "$teams" | cut -f1)"
+    elif [[ "$count" == 0 ]]; then die "no Apple ID in Xcode. Open Xcode › Settings › Accounts, click +, sign in with an Apple ID (free is fine), then run this again."
+    else die "several signing teams found; pick one with --team:
+$(printf '%s\n' "$teams" | sed 's/^/  /')"
+    fi
+  fi
+  config_set team "$team"
+
+  # Each team needs its own bundle ID (Apple won't let two teams register the
+  # same one). Keep it stable so reinstalls keep her projects.
+  local bundle="${MARGINALIA_BUNDLE_ID:-$(config_get bundle)}"
+  if [[ -z "$bundle" ]]; then
+    bundle="$DEFAULT_BUNDLE_ID.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')"
+    config_set bundle "$bundle"
+  fi
+
+  # Which iPad.
+  if [[ -z "$device" ]]; then
+    local ipads count
+    ipads="$(list_ipads)"
+    count="$(printf '%s' "$ipads" | grep -c . || true)"
+    [[ "$count" != 0 ]] || die "no iPad found. Connect it with a cable, unlock it, tap Trust, then run this again.
+  After the first install over a cable, Xcode can reach it over Wi-Fi too."
+    [[ "$count" == 1 ]] || die "several iPads found; pick one with --device:
+$(printf '%s\n' "$ipads" | cut -f1,2 | sed 's/^/  /')"
+    device="$(printf '%s' "$ipads" | cut -f1)"
+    local devmode
+    devmode="$(printf '%s' "$ipads" | cut -f4)"
+    if [[ "$devmode" == "disabled" ]]; then
+      die "Developer Mode is off on the iPad. On the iPad: Settings › Privacy & Security › Developer Mode › on, restart when asked, then run this again.
+  (If the switch isn't there, run this command once more; it appears after Xcode first talks to the iPad.)"
+    fi
+  fi
+
+  generate_project
+  step "Building Marginalia $VERSION for the iPad (team $team, bundle $bundle)"
+  run_xcodebuild "$BUILD/logs/ipad.log" \
+    -project Marginalia.xcodeproj -scheme Marginalia -configuration Release \
+    -destination "id=$device" \
+    -derivedDataPath "$BUILD/ipad" \
+    -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
+    DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic PRODUCT_BUNDLE_IDENTIFIER="$bundle" \
+    build
+  local app="$BUILD/ipad/Build/Products/Release-iphoneos/Marginalia.app"
+  ok "Built and signed"
+
+  step "Installing on the iPad"
+  xcrun devicectl device install app --device "$device" "$app" >/dev/null || die "install failed. Is the iPad unlocked and connected?"
+  ok "Installed"
+  if xcrun devicectl device process launch --device "$device" "$bundle" >/dev/null 2>&1; then
+    ok "Launched"
+  else
+    warn "Installed, but iPadOS won't open it until you trust the developer once:"
+    say  "    iPad › Settings › General › VPN & Device Management › your Apple ID › Trust"
+  fi
+  if [[ "$(list_teams | grep "^$team" | cut -f3)" == "free" ]]; then
+    say ""
+    say "  Signed with a free Apple ID: the app stops opening after 7 days."
+    say "  Run scripts/marginalia ipad again any time to renew it. Projects are kept."
+  fi
+}
+
+cmd_ipa() {
+  require_xcode
+  require_ios_platform
+  generate_project
+  step "Building an unsigned .ipa (for AltStore, SideStore or similar, which sign it themselves)"
+  run_xcodebuild "$BUILD/logs/ipa.log" \
+    -project Marginalia.xcodeproj -scheme Marginalia -configuration Release \
+    -destination 'generic/platform=iOS' \
+    -derivedDataPath "$BUILD/ipa" \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+    build
+  local stage="$BUILD/ipa-stage" ipa="$DIST/Marginalia-$VERSION.ipa"
+  rm -rf "$stage"; mkdir -p "$stage/Payload" "$DIST"
+  ditto "$BUILD/ipa/Build/Products/Release-iphoneos/Marginalia.app" "$stage/Payload/Marginalia.app"
+  rm -f "$ipa"
+  (cd "$stage" && zip -qry "$ipa" Payload)
+  ok "Created $ipa ($(du -h "$ipa" | cut -f1 | tr -d ' '))"
+}
+
+cmd_test() {
+  require_xcode
+  generate_project
+  step "Running the tests on the Mac build"
+  local log="$BUILD/logs/test.log" status=0
+  mkdir -p "$(dirname "$log")"
+  xcodebuild -project Marginalia.xcodeproj -scheme Marginalia \
+    -destination 'platform=macOS,variant=Mac Catalyst' \
+    -derivedDataPath "$BUILD/test" \
+    CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
+    test > "$log" 2>&1 || status=$?
+  grep -E "Test Case .* failed|\.swift:[0-9]+: error:" "$log" | head -20 || true
+  grep -E "Executed [0-9]+ tests" "$log" | tail -1 | sed 's/^[[:space:]]*/  /' || true
+  [[ $status == 0 ]] || die "tests failed. Full log: $log"
+  ok "All tests passed"
+}
+
+cmd_help() {
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+case "${1:-help}" in
+  doctor)  shift; cmd_doctor "$@" ;;
+  mac)     shift; cmd_mac "$@" ;;
+  dmg)     shift; cmd_dmg "$@" ;;
+  ipad)    shift; cmd_ipad "$@" ;;
+  ipa)     shift; cmd_ipa "$@" ;;
+  teams)   shift; cmd_teams "$@" ;;
+  devices) shift; cmd_devices "$@" ;;
+  test)    shift; cmd_test "$@" ;;
+  help|-h|--help) cmd_help ;;
+  *) die "unknown command \"$1\". Run scripts/marginalia help" ;;
+esac
