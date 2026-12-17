@@ -21,7 +21,7 @@ enum StoreError: LocalizedError {
 ///     Projects/<project-id>/project.json
 ///     Projects/<project-id>/Documents/<doc-id>.pdf
 ///
-/// Plain files keep her work readable without the app, and the same layout
+/// Plain files keep the user's work readable without the app, and the same layout
 /// works inside the app's iCloud Drive folder for syncing between devices.
 /// Reads and writes go through `NSFileCoordinator` so they cooperate with
 /// iCloud.

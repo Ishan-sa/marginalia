@@ -120,8 +120,8 @@ struct DocumentPane: View {
 
     static let foldHeight: CGFloat = 56
 
-    /// Folds the document where she squeezed it: the passage above her top
-    /// finger stays in the upper pane, the passage below her lower finger
+    /// Folds the document where it was squeezed: the passage above the top
+    /// finger stays in the upper pane, the passage below the lower finger
     /// opens in the lower pane, and everything between is pressed into the
     /// fold band.
     private func foldReader(_ squeeze: Squeeze, in documentID: UUID) {

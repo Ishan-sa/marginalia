@@ -1,7 +1,7 @@
 import Foundation
 import PencilKit
 
-/// Combines two edited copies of a project, for when her iPad and Mac both
+/// Combines two edited copies of a project, for when an iPad and a Mac both
 /// changed it before syncing (or iCloud reports a conflict).
 ///
 /// It is a three-way merge against the last copy both sides agreed on

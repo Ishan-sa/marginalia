@@ -24,7 +24,7 @@ struct PDFKitView: UIViewRepresentable {
     /// second pane of a split reader doesn't).
     var remembersPosition = true
     var onPageChange: ((Int) -> Void)?
-    /// Called when she squeezes the page vertically with two fingers and
+    /// Called when the user squeezes the page vertically with two fingers and
     /// lets go with it pressed flat.
     var onSqueeze: ((Squeeze) -> Void)?
     /// Reports the spot at this edge of the reader as it scrolls (used by a
@@ -84,7 +84,7 @@ struct PDFKitView: UIViewRepresentable {
         coordinator.onEdgeChange = onEdgeChange
 
         if view.document !== document {
-            // Remember where she was in the old document before swapping.
+            // Remember where the user was in the old document before swapping.
             if remembersPosition, let oldID = coordinator.documentID, let old = view.document,
                let page = view.currentPage {
                 session.readingPosition[oldID] = old.index(for: page)
@@ -125,7 +125,7 @@ struct PDFKitView: UIViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 guard let selection = request.anchor.selection(in: document) else { return }
                 Self.scroll(view, toShow: selection)
-                // Flash the passage; this is not her selection, so the
+                // Flash the passage; this is not the user's selection, so the
                 // highlight/excerpt bar stays hidden.
                 coordinator.suppressSelectionEvents = true
                 view.setCurrentSelection(selection, animate: true)
@@ -210,7 +210,7 @@ struct PDFKitView: UIViewRepresentable {
         // MARK: Squeezing
 
         /// A vertical two-finger squeeze folds the document: the text between
-        /// her fingers presses flat, and letting go folds it away between two
+        /// the fingers presses flat, and letting go folds it away between two
         /// panes. Sideways pinches stay ordinary zooming.
         @MainActor @objc func pinched(_ gesture: UIPinchGestureRecognizer) {
             guard let view = gesture.view as? PDFView, onSqueeze != nil else { return }
@@ -221,7 +221,7 @@ struct PDFKitView: UIViewRepresentable {
                 let b = gesture.location(ofTouch: 1, in: view)
                 // The pinch is only recognized once the fingers have moved;
                 // work back to where they first landed, which is the text
-                // she meant to fold between.
+                // the user meant to fold between.
                 let centre = (a.y + b.y) / 2
                 let scale = max(gesture.scale, 0.2)
                 let startTop = centre + (min(a.y, b.y) - centre) / scale

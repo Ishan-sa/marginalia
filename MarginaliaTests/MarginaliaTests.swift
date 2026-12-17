@@ -656,7 +656,7 @@ final class SyncTests: XCTestCase {
 
         ipad.reloadFromDisk(id)
         XCTAssertEqual(ipad.project(id: id)?.workspace.cards.map(\.text), ["Duty", "Breach: standard of care"],
-                       "her edit isn't thrown away")
+                       "the edit isn't thrown away")
     }
 
     func testRenameOnOneDeviceAndHighlightsOnTheOtherMerge() throws {

@@ -37,10 +37,10 @@ final class ProjectSession {
     var pulsingCardID: UUID?
 
     /// The workspace reports the canvas point at the middle of its visible
-    /// area, so new cards land where she is looking.
+    /// area, so new cards land where the user is looking.
     @ObservationIgnored var workspaceVisibleCenter = CGPoint(x: 600, y: 400)
     @ObservationIgnored private var pdfCache: [UUID: PDFDocument] = [:]
-    /// Last page index read in each document, so switching tabs keeps her place.
+    /// Last page index read in each document, so switching tabs keeps the user's place.
     @ObservationIgnored var readingPosition: [UUID: Int] = [:]
 
     init(store: ProjectStore, project: Project) {
@@ -222,7 +222,7 @@ final class ProjectSession {
         pulsingCardID = id
     }
 
-    /// Near the middle of what she's looking at, nudged down until it no
+    /// Near the middle of what the user is looking at, nudged down until it no
     /// longer sits on top of another card.
     private func nextCardPosition() -> CGPoint {
         var point = clamped(workspaceVisibleCenter)

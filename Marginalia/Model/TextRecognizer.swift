@@ -36,7 +36,7 @@ enum TextRecognizer {
             let string = candidate.string
             var index = string.startIndex
             // Split the line into words so each sits over its own ink; that
-            // keeps highlights lined up with what she sees.
+            // keeps highlights lined up with what the user sees.
             for token in string.split(whereSeparator: \.isWhitespace) {
                 guard let range = string.range(of: token, range: index..<string.endIndex) else { continue }
                 index = range.upperBound

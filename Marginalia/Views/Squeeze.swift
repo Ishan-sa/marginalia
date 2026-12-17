@@ -86,8 +86,8 @@ struct DocumentStrip {
 
 // MARK: - The live squeeze
 
-/// Shown over the reader while she squeezes: the page above her top finger
-/// rides down with it, the page below her lower finger rides up, and what's
+/// Shown over the reader during a squeeze: the page above the top finger
+/// rides down with it, the page below the lower finger rides up, and what's
 /// between them is pressed flat like a closing accordion.
 final class SqueezeOverlay: UIView {
     private let image: CGImage
