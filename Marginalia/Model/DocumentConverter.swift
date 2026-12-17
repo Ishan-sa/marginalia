@@ -10,7 +10,7 @@ import WebKit
 /// - PDF: used as is.
 /// - Word, PowerPoint, Excel, Pages, Keynote, Numbers: on iPad, rendered by
 ///   WebKit's built-in document viewer, then printed to PDF. On the Mac,
-///   Word files are laid out by Marginalia from their XML.
+///   Word and PowerPoint files are laid out by Marginalia from their XML.
 /// - Plain text, Markdown, RTF, HTML: laid out with UIKit's print system,
 ///   so the text stays selectable and searchable.
 /// - Images: one page per image, scaled to fit, with the words read by
@@ -127,7 +127,7 @@ enum DocumentConverter {
 
     /// Word, PowerPoint and friends. On iPad, WebKit's document viewer keeps
     /// the original layout. On the Mac (whose WebKit can't show Office files)
-    /// or if WebKit fails, Word files are laid out from their XML,
+    /// or if WebKit fails, Word and PowerPoint are laid out from their XML,
     /// and as a last resort the bare text is read out.
     private static func officePDF(_ url: URL) async throws -> Data {
         #if !targetEnvironment(macCatalyst)
@@ -140,6 +140,8 @@ enum DocumentConverter {
         switch url.pathExtension.lowercased() {
         case "docx":
             if let data = try? await wordPDF(url) { return data }
+        case "pptx":
+            if let data = try? PowerPointRenderer.pdf(from: Data(contentsOf: url)) { return data }
         default:
             break
         }

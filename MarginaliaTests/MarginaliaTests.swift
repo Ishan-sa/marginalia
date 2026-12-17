@@ -424,6 +424,26 @@ final class ConversionTests: XCTestCase {
         XCTAssertTrue(html.contains("<h1"), "the title becomes a heading")
     }
 
+    func testPowerPointSlidesKeepTheirLayout() throws {
+        let data = try PowerPointRenderer.pdf(from: Data(contentsOf: try fixture("lecture-deck.pptx")))
+        try? data.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("deck-render.pdf"))
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertEqual(pdf.pageCount, 2, "one page per slide")
+        let size = try XCTUnwrap(pdf.page(at: 0)?.bounds(for: .mediaBox).size)
+        XCTAssertEqual(size.width, 720, accuracy: 0.5, "4:3 slide, 10 inches wide")
+        XCTAssertEqual(size.height, 540, accuracy: 0.5)
+        let first = try XCTUnwrap(pdf.page(at: 0)?.string)
+        XCTAssertTrue(first.contains("Negligence: the four elements"))
+        XCTAssertTrue(first.contains("Owed to foreseeable plaintiffs"))
+        let second = try XCTUnwrap(pdf.page(at: 1)?.string).normalizedExcerpt
+        XCTAssertTrue(second.contains("Damages by year"), "title comes from the layout's placeholder")
+        XCTAssertTrue(second.contains("Awards rose sharply in year three"))
+        // The text box sits right of the picture, as on the slide.
+        let page = try XCTUnwrap(pdf.page(at: 1))
+        let box = try XCTUnwrap(pdf.findString("Awards rose", withOptions: []).first).bounds(for: page)
+        XCTAssertGreaterThan(box.minX, 6.3 * 72 - 2)
+    }
+
     func testWordTextExtractorReadsParagraphs() throws {
         let text = try OfficeTextExtractor.attributedText(for: try fixture("memo.docx")).string
         XCTAssertTrue(text.contains("Memo on negligence\n"))
