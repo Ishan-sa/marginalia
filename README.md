@@ -6,7 +6,7 @@ argument. Every excerpt stays linked to the exact spot it came from.
 
 Built for law school reading (cases, statutes, articles), but it works for any PDF.
 
-![Marginalia on iPad: a case split to show pages 2 and 4, with linked excerpt cards on the workspace](docs/ipad.png)
+![Marginalia on iPad: a case folded so the holding sits right above the disposition, with pages 3–4 pressed into the band between them, and linked excerpt cards on the workspace](docs/ipad.png)
 
 ## What it does
 
