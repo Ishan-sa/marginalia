@@ -67,7 +67,16 @@ final class ProjectSession {
         activeDocumentID.flatMap { project.document($0) }
     }
 
+    /// Bumped when document files arrive from another device, so readers
+    /// showing "can't open" try again.
+    private(set) var documentsRevision = 0
+
+    func documentsArrived() {
+        documentsRevision += 1
+    }
+
     func pdfDocument(for id: UUID) -> PDFDocument? {
+        _ = documentsRevision
         if let cached = pdfCache[id] { return cached }
         guard let ref = project.document(id) else { return nil }
         let doc = PDFDocument(url: store.fileURL(for: ref, in: project.id))

@@ -101,6 +101,9 @@ struct ProjectView: View {
         } message: {
             Text(exportError ?? "")
         }
+        .onChange(of: session.store.documentArrivals[session.project.id]) { _, _ in
+            session.documentsArrived()
+        }
         .onChange(of: session.store.externalChanges[session.project.id]) { _, _ in
             // Another device changed this project.
             if let updated = session.store.project(id: session.project.id) {

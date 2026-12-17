@@ -32,10 +32,14 @@ final class ProjectStore {
     private(set) var rootURL: URL
     /// Bumped for a project when a newer copy arrived from another device.
     private(set) var externalChanges: [UUID: Int] = [:]
+    /// Bumped for a project when one of its document files finished
+    /// downloading from iCloud.
+    private(set) var documentArrivals: [UUID: Int] = [:]
 
     /// The copy of each project last read from or written to disk: the
     /// common ancestor when merging edits made on two devices.
     @ObservationIgnored private var base: [UUID: Project] = [:]
+    @ObservationIgnored private var downloadedFiles: Set<String> = []
 
     @ObservationIgnored private var pendingSaves: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private let fm = FileManager.default
@@ -308,17 +312,26 @@ final class ProjectStore {
         defer { query.enableUpdates() }
 
         var changedProjects = Set<UUID>()
+        var arrivals = Set<UUID>()
         for case let item as NSMetadataItem in query.results {
             guard let url = item.value(forAttribute: NSMetadataItemURLKey) as? URL else { continue }
             let status = item.value(forAttribute: NSMetadataUbiquitousItemDownloadingStatusKey) as? String
             if status != NSMetadataUbiquitousItemDownloadingStatusCurrent {
                 try? fm.startDownloadingUbiquitousItem(at: url)
+                downloadedFiles.remove(url.path)
             } else if url.lastPathComponent == "project.json",
                       let id = UUID(uuidString: url.deletingLastPathComponent().lastPathComponent) {
                 changedProjects.insert(id)
+            } else if url.pathExtension.lowercased() == "pdf", !downloadedFiles.contains(url.path),
+                      let id = UUID(uuidString: url.deletingLastPathComponent()
+                        .deletingLastPathComponent().lastPathComponent) {
+                // A document another device added has finished downloading.
+                downloadedFiles.insert(url.path)
+                arrivals.insert(id)
             }
         }
         changedProjects.forEach(reloadFromDisk)
+        for id in arrivals { documentArrivals[id, default: 0] += 1 }
     }
 
     // MARK: Tutorial
