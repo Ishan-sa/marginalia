@@ -412,6 +412,7 @@ final class ConversionTests: XCTestCase {
             XCTAssertTrue(text.contains(expected), "missing \(expected)")
         }
         XCTAssertTrue(text.contains("1.") && text.contains("2."), "numbered list keeps its numbers")
+        XCTAssertFalse(text.contains("\u{FB00}") || text.contains("\u{FB01}"), "no ligatures to trip up search")
         XCTAssertTrue(text.contains("•"), "bullets keep their markers")
     }
 
@@ -439,6 +440,9 @@ final class ConversionTests: XCTestCase {
         let second = try XCTUnwrap(pdf.page(at: 1)?.string).normalizedExcerpt
         XCTAssertTrue(second.contains("Damages by year"), "title comes from the layout's placeholder")
         XCTAssertTrue(second.contains("Awards rose sharply in year three"))
+        // The system font embeds as a variable font PDFKit on the Mac can't draw.
+        let fonts = String(decoding: data, as: UTF8.self)
+        XCTAssertFalse(fonts.contains("/BaseFont /AAAAAB+.SF"), "slides don't embed the system font")
         // The text box sits right of the picture, as on the slide.
         let page = try XCTUnwrap(pdf.page(at: 1))
         let box = try XCTUnwrap(pdf.findString("Awards rose", withOptions: []).first).bounds(for: page)

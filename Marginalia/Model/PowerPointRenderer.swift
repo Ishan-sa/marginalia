@@ -228,6 +228,8 @@ struct PowerPointRenderer {
                 firstFont = firstFont ?? font
                 var attributes: [NSAttributedString.Key: Any] = [
                     .font: font,
+                    // Ligatures ("ff" as one glyph) would break search and excerpts.
+                    .ligature: 0,
                     .foregroundColor: rPr.flatMap { context.color(in: $0) } ?? defaults.color(context)
                         ?? fallbackColor ?? UIColor.black
                 ]
@@ -407,7 +409,12 @@ private struct RunDefaults {
 
     func font(scale: CGFloat) -> UIFont {
         let size = max(4, size * scale)
-        var font = typeface.flatMap { UIFont(name: $0, size: size) } ?? UIFont.systemFont(ofSize: size)
+        // Never the system font: it embeds as a variable font that PDFKit
+        // on the Mac draws as nothing. Fonts the slide names but this device
+        // lacks (Calibri, Aptos…) fall back to Helvetica Neue.
+        var font = typeface.flatMap { UIFont(name: $0, size: size) }
+            ?? UIFont(name: "HelveticaNeue", size: size)
+            ?? UIFont.systemFont(ofSize: size)
         var traits: UIFontDescriptor.SymbolicTraits = []
         if bold { traits.insert(.traitBold) }
         if italic { traits.insert(.traitItalic) }

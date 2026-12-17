@@ -241,7 +241,7 @@ struct WordHTMLConverter {
         let page = """
         <!DOCTYPE html><html><head><meta charset="utf-8"><style>
         body { margin: 0; font-family: \(font); font-size: \(fontSize)pt; line-height: 1.2; color: #000;
-               -webkit-print-color-adjust: exact; }
+               -webkit-print-color-adjust: exact; font-variant-ligatures: none; }
         p { margin: 0 0 6pt 0; min-height: 1em; }
         h1, h2, h3, h4, h5, h6 { margin: 12pt 0 6pt 0; font-weight: bold; page-break-after: avoid; }
         h1 { font-size: 22pt; } h2 { font-size: 16pt; } h3 { font-size: 13pt; }
