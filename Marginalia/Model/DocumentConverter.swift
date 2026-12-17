@@ -182,7 +182,7 @@ enum DocumentConverter {
 
     // MARK: Helpers
 
-    static let paper = CGRect(x: 0, y: 0, width: 612, height: 792)  // US Letter
+    nonisolated static let paper = CGRect(x: 0, y: 0, width: 612, height: 792)  // US Letter
 
     /// Lays out a print formatter onto pages (Letter with one-inch margins
     /// unless told otherwise).
