@@ -57,6 +57,10 @@ struct ProjectView: View {
         }
         .navigationTitle(session.project.name)
         .navigationBarTitleDisplayMode(.inline)
+        // Title beside the back button rather than centred over the divider
+        // between the panes, on one solid bar across both.
+        .toolbarRole(.editor)
+        .toolbarBackground(.visible, for: .navigationBar)
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { showingSearch = true } label: {

@@ -67,7 +67,7 @@ struct PageStrip: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 92)
-        .background(.bar)
+        .background(Color(uiColor: .secondarySystemBackground), ignoresSafeAreaEdges: [])
         .overlay(alignment: .top) { Divider() }
         .overlay(alignment: .bottom) { Divider() }
     }

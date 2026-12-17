@@ -217,7 +217,10 @@ struct DocumentPane: View {
             .padding(.trailing, 12)
         }
         .padding(.vertical, 8)
-        .background(.bar)
+        // A solid colour, kept out of the safe area: the translucent bar
+        // material picks up the desktop's colour on the Mac and would spread
+        // up under the title bar, tinting only this pane.
+        .background(Color(uiColor: .secondarySystemBackground), ignoresSafeAreaEdges: [])
     }
 
     // MARK: Selection bar
