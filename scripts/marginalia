@@ -1,22 +1,27 @@
 #!/usr/bin/env bash
 # Marginalia setup tool. Builds and installs the app on a Mac and an iPad.
 #
-#   scripts/marginalia doctor          check this Mac is ready, say what's missing
-#   scripts/marginalia mac [--install] build the Mac app (and copy it to Applications)
-#   scripts/marginalia dmg             build dist/Marginalia-<version>.dmg to share
-#   scripts/marginalia ipad            build and install on a connected iPad
-#   scripts/marginalia ipa             build dist/Marginalia-<version>.ipa for sideloading tools
-#   scripts/marginalia refresh         reinstall on the iPad if the 7-day signature is running out
+#   scripts/marginalia doctor            check this Mac is ready, say what's missing
+#   scripts/marginalia mac [--install]   build the Mac app (and copy it to Applications)
+#   scripts/marginalia dmg               build dist/Marginalia-<version>.dmg to share
+#   scripts/marginalia ipad [--team ID] [--device UDID]
+#                                        build and install on an iPad
+#   scripts/marginalia refresh [--force] renew the iPad install when its signature is running out
 #   scripts/marginalia auto-refresh on|off|status
-#                                      let this Mac run "refresh" in the background
-#   scripts/marginalia teams           list the Apple signing teams Xcode knows about
-#   scripts/marginalia devices         list connected iPads
-#   scripts/marginalia test            run the test suite
+#                                        let this Mac run "refresh" in the background
+#   scripts/marginalia ipa               build dist/Marginalia-<version>.ipa for sideloading tools
+#   scripts/marginalia teams             list the Apple signing teams Xcode knows about
+#   scripts/marginalia devices           list iPads paired with this Mac
+#   scripts/marginalia test              run the test suite
+#   scripts/marginalia xcode             generate the Xcode project and open it
 #
 # Written to be run by a person or by an AI coding agent: every failure says
 # what to do next. See AGENTS.md for the full guided setup.
 
 set -euo pipefail
+
+# Homebrew isn't always on the PATH of a fresh shell or a background job.
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -24,7 +29,9 @@ BUILD="$ROOT/build"
 DIST="$ROOT/dist"
 LOCAL_CONFIG="$ROOT/.marginalia-local"
 VERSION="$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' project.yml | head -1)"
-DEFAULT_BUNDLE_ID="com.ishansachdeva.marginalia"
+BUNDLE_ID="com.ishansachdeva.marginalia"
+XCODEGEN_VERSION="2.49.1"
+XCODEGEN_SHA256="85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b"
 
 if [[ -t 1 ]]; then
   BOLD=$'\033[1m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'; RED=$'\033[31m'; RESET=$'\033[0m'
@@ -38,9 +45,10 @@ ok()   { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
 warn() { printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
 bad()  { printf '  %s✗%s %s\n' "$RED" "$RESET" "$*"; }
 die()  { printf '\n%sError:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+stamp() { date '+%Y-%m-%d %H:%M'; }
 
-# Remembered choices (team, bundle ID, device) live in .marginalia-local,
-# which git ignores.
+# Remembered choices (team, bundle ID, iPad, signature expiry) live in
+# .marginalia-local, which git ignores.
 config_get() { [[ -f "$LOCAL_CONFIG" ]] && sed -n "s/^$1=//p" "$LOCAL_CONFIG" | tail -1 || true; }
 config_set() {
   touch "$LOCAL_CONFIG"
@@ -61,36 +69,83 @@ run_xcodebuild() {
   fi
 }
 
-# MARK: - Checks
+# MARK: - Xcode
+
+# Xcode in Applications, even when the command-line tools are what's
+# selected (installing git first selects them). Using DEVELOPER_DIR avoids
+# needing sudo to switch.
+find_xcode_app() {
+  local candidate
+  for candidate in /Applications/Xcode.app /Applications/Xcode*.app; do
+    [[ -d "$candidate/Contents/Developer" ]] && { echo "$candidate"; return 0; }
+  done
+  return 1
+}
+
+if [[ -z "${DEVELOPER_DIR:-}" ]]; then
+  selected="$(xcode-select -p 2>/dev/null || true)"
+  if [[ "$selected" != *".app/Contents/Developer" ]] && xcode_app="$(find_xcode_app)"; then
+    export DEVELOPER_DIR="$xcode_app/Contents/Developer"
+  fi
+fi
 
 has_xcode() {
-  local dir
-  dir="$(xcode-select -p 2>/dev/null || true)"
+  local dir="${DEVELOPER_DIR:-$(xcode-select -p 2>/dev/null || true)}"
   [[ "$dir" == *".app/Contents/Developer" ]] && xcodebuild -version >/dev/null 2>&1
 }
 
 require_xcode() {
-  has_xcode || die "Xcode isn't installed or selected.
-  1. Install Xcode from the Mac App Store (free, large download).
-  2. Open it once and let it finish installing components.
-  3. If it's installed but not selected: sudo xcode-select -s /Applications/Xcode.app"
+  has_xcode || die "Xcode isn't installed.
+  1. Install Xcode from the Mac App Store (free, several GB):
+     open \"macappstores://apps.apple.com/app/xcode/id497799835\"
+  2. Open it once and let it finish installing components."
 }
 
 require_ios_platform() {
   xcodebuild -showsdks 2>/dev/null | grep -q -- "-sdk iphoneos" || die "Xcode's iOS platform isn't installed.
-  Run: xcodebuild -downloadPlatform iOS
-  (or Xcode › Settings › Components › iOS)"
+  Run: xcodebuild -downloadPlatform iOS   (several GB)
+  or use Xcode › Settings › Components › iOS"
+}
+
+# Newest iOS SDK this Xcode has, e.g. "26.4".
+ios_sdk_version() {
+  xcodebuild -showsdks 2>/dev/null | sed -n 's/.*-sdk iphoneos\([0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -1
+}
+
+# MARK: - XcodeGen
+
+# XcodeGen turns project.yml into the Xcode project. Use an installed copy,
+# or fetch the pinned release into build/tools (no Homebrew needed).
+xcodegen_bin() {
+  if command -v xcodegen >/dev/null 2>&1; then command -v xcodegen; return 0; fi
+  local local_bin="$BUILD/tools/xcodegen/bin/xcodegen"
+  if [[ ! -x "$local_bin" ]]; then
+    # Progress goes to stderr: this function's output is the path.
+    step "Fetching XcodeGen $XCODEGEN_VERSION (one time, about 5 MB)" >&2
+    local zip="$BUILD/tools/xcodegen.zip"
+    mkdir -p "$BUILD/tools"
+    curl -fsSL -o "$zip" \
+      "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip" \
+      || die "couldn't download XcodeGen. Check the internet connection, or install it with: brew install xcodegen"
+    [[ "$(shasum -a 256 "$zip" | cut -d' ' -f1)" == "$XCODEGEN_SHA256" ]] \
+      || { rm -f "$zip"; die "the XcodeGen download didn't match its checksum; not using it. Install it with: brew install xcodegen"; }
+    rm -rf "$BUILD/tools/xcodegen"
+    unzip -q "$zip" -d "$BUILD/tools"
+    rm -f "$zip"
+    ok "XcodeGen ready in build/tools" >&2
+  fi
+  echo "$local_bin"
 }
 
 generate_project() {
-  command -v xcodegen >/dev/null 2>&1 || die "XcodeGen isn't installed. It generates the Xcode project from project.yml.
-  With Homebrew: brew install xcodegen
-  Without Homebrew: https://github.com/yonaskolb/XcodeGen#installing"
-  xcodegen generate --quiet
+  "$(xcodegen_bin)" generate --quiet
 }
 
-# Signing teams Xcode knows about: "TEAMID<TAB>Name<TAB>free|paid".
+# MARK: - Teams and iPads
+
+# Signing teams Xcode knows about: "TEAMID<TAB>Name<TAB>free|paid|unknown".
 list_teams() {
+  has_xcode || return 0
   /usr/bin/python3 - <<'PY' 2>/dev/null || true
 import plistlib, os, subprocess, re
 seen = {}
@@ -128,8 +183,10 @@ for tid, (name, kind) in seen.items():
 PY
 }
 
-# Connected iPads: "UDID<TAB>Name<TAB>state<TAB>developerMode".
+# iPads paired with this Mac (reachable or not):
+# "UDID<TAB>Name<TAB>connection<TAB>developerMode<TAB>iPadOS".
 list_ipads() {
+  has_xcode || return 0
   local json
   json="$(mktemp)"
   xcrun devicectl list devices --json-output "$json" >/dev/null 2>&1 || { rm -f "$json"; return 0; }
@@ -141,56 +198,110 @@ for d in data.get("result", {}).get("devices", []):
     if hw.get("deviceType") != "iPad":
         continue
     print("\t".join([hw.get("udid") or d.get("identifier", ""), props.get("name", "iPad"),
-                     conn.get("tunnelState", "unknown"), str(props.get("developerModeStatus", "unknown"))]))
+                     conn.get("tunnelState", "unknown"), str(props.get("developerModeStatus", "unknown")),
+                     str(props.get("osVersionNumber", "?"))]))
 PY
   rm -f "$json"
+}
+
+ipad_field() { list_ipads | awk -F'\t' -v id="$1" -v col="$2" '$1 == id { print $col }'; }
+
+# Major version of a version string ("26.1" → 26).
+major() { printf '%s' "${1%%.*}"; }
+
+# MARK: - Signing profiles (iPad)
+
+profile_dirs=("$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles" "$HOME/Library/MobileDevice/Provisioning Profiles")
+
+# Expiry (seconds since 1970) of the profile inside a built app, if any.
+profile_expiry() {
+  local profile="$1/embedded.mobileprovision" iso
+  [[ -f "$profile" ]] || return 0
+  iso="$(security cms -D -i "$profile" 2>/dev/null | plutil -extract ExpirationDate raw -o - - 2>/dev/null || true)"
+  [[ -n "$iso" ]] && date -j -u -f "%Y-%m-%dT%H:%M:%SZ" "$iso" +%s 2>/dev/null || true
+}
+
+# Xcode reuses a cached profile until it expires, so rebuilding a few days
+# in wouldn't move the 7-day expiry. Set this app's cached profiles aside so
+# Xcode makes a fresh one.
+set_aside_cached_profiles() {
+  local bundle="$1" dir file kept="$BUILD/old-profiles"
+  for dir in "${profile_dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for file in "$dir"/*.mobileprovision "$dir"/*.provisionprofile; do
+      [[ -f "$file" ]] || continue
+      if security cms -D -i "$file" 2>/dev/null | grep -q "<string>[A-Z0-9]*\.$bundle</string>"; then
+        mkdir -p "$kept"
+        mv "$file" "$kept/"
+      fi
+    done
+  done
 }
 
 # MARK: - Commands
 
 cmd_doctor() {
   local ready=1
-  step "Checking this Mac"
+  step "This Mac"
   ok "macOS $(sw_vers -productVersion) on $(uname -m)"
-
+  local free_gb
+  free_gb="$(df -g "$HOME" | awk 'NR==2 {print $4}')"
   if has_xcode; then
-    ok "$(xcodebuild -version | head -1) at $(xcode-select -p | sed 's|/Contents/Developer||')"
+    local where="${DEVELOPER_DIR:-$(xcode-select -p)}"
+    ok "$(xcodebuild -version | head -1) at ${where%/Contents/Developer}"
     if ! xcodebuild -checkFirstLaunchStatus >/dev/null 2>&1; then
       warn "Xcode may have unfinished first-launch tasks; if a build fails, run: sudo xcodebuild -runFirstLaunch"
     fi
-    if xcodebuild -showsdks 2>/dev/null | grep -q -- "-sdk iphoneos"; then ok "iOS platform installed (needed for iPad)"
-    else warn "iOS platform missing (only needed for iPad): xcodebuild -downloadPlatform iOS"; fi
+    if command -v xcodegen >/dev/null 2>&1 || [[ -x "$BUILD/tools/xcodegen/bin/xcodegen" ]]; then
+      ok "XcodeGen available"
+    else
+      ok "XcodeGen will be fetched automatically on the first build"
+    fi
   else
-    bad "Xcode not installed: get it free from the Mac App Store, open it once"; ready=0
+    bad "Xcode not installed. It's only needed to build from source (Mac) or to install on an iPad."
+    say "    The ready-made Mac disk image needs nothing else."
+    say "    To install Xcode (free): open \"macappstores://apps.apple.com/app/xcode/id497799835\""
+    if [[ -n "$free_gb" ]] && (( free_gb < 40 )); then
+      warn "Only ${free_gb} GB free; Xcode plus its iOS platform needs about 40 GB"
+    fi
+    ready=0
   fi
 
-  if command -v xcodegen >/dev/null 2>&1; then ok "XcodeGen $(xcodegen --version 2>/dev/null | awk '{print $NF}')"
-  elif command -v brew >/dev/null 2>&1; then bad "XcodeGen missing: brew install xcodegen"; ready=0
-  else bad "XcodeGen missing: install Homebrew (https://brew.sh) then brew install xcodegen"; ready=0; fi
+  if has_xcode; then
+    step "For an iPad"
+    local sdk
+    sdk="$(ios_sdk_version)"
+    if [[ -n "$sdk" ]]; then ok "iOS platform $sdk installed"
+    else bad "iOS platform missing: xcodebuild -downloadPlatform iOS (several GB)"; fi
 
-  step "For installing on an iPad"
-  local teams
-  teams="$(list_teams)"
-  if [[ -n "$teams" ]]; then
-    while IFS=$'\t' read -r id name kind; do ok "Signing team $id  $name ($kind)"; done <<< "$teams"
-  else
-    warn "No Apple ID in Xcode yet: Xcode › Settings › Accounts › + › Apple ID (a free one works)"
-  fi
-  local ipads
-  ipads="$(list_ipads)"
-  if [[ -n "$ipads" ]]; then
-    while IFS=$'\t' read -r udid name state devmode; do
-      ok "iPad \"$name\" ($udid), $state, Developer Mode: $devmode"
-    done <<< "$ipads"
-  else
-    warn "No iPad found: connect it with a cable, unlock it and tap Trust"
+    local teams
+    teams="$(list_teams)"
+    if [[ -n "$teams" ]]; then
+      while IFS=$'\t' read -r id name kind; do ok "Signing team $id  $name ($kind)"; done <<< "$teams"
+    else
+      warn "No Apple ID in Xcode yet: Xcode › Settings › Accounts › + › Apple ID (a free one works)"
+    fi
+
+    local ipads
+    ipads="$(list_ipads)"
+    if [[ -n "$ipads" ]]; then
+      while IFS=$'\t' read -r udid name state devmode os; do
+        ok "iPad \"$name\" (iPadOS $os, $udid): $state, Developer Mode $devmode"
+        if [[ -n "$sdk" && "$os" != "?" ]] && (( $(major "$os") > $(major "$sdk") )); then
+          bad "This Xcode (iOS $sdk) is older than the iPad (iPadOS $os). Update Xcode from the App Store."
+        fi
+      done <<< "$ipads"
+    else
+      warn "No iPad paired yet: connect it with a cable, unlock it and tap Trust"
+    fi
   fi
 
   step "Result"
   if [[ $ready == 1 ]]; then
     say "  Ready to build. Next: scripts/marginalia mac --install   and/or   scripts/marginalia ipad"
   else
-    say "  Fix the items marked ✗ above, then run scripts/marginalia doctor again."
+    say "  Not ready to build yet (see ✗ above). A ready-made Mac disk image doesn't need any of this."
+    return 1
   fi
 }
 
@@ -212,6 +323,15 @@ cmd_mac() {
     build
   local app
   app="$(mac_app_path)"
+
+  # Without a developer certificate, macOS identifies the app by the hash of
+  # this exact build, so a newer build would count as a different app and
+  # have to ask for its own data. Name it by its bundle ID instead.
+  local entitlements="$BUILD/mac/entitlements.plist"
+  codesign -d --entitlements :- "$app" > "$entitlements" 2>/dev/null
+  codesign --force --sign - --options runtime --entitlements "$entitlements" \
+    -r="designated => identifier \"$BUNDLE_ID\"" "$app" 2>/dev/null \
+    || die "couldn't sign the app. Full build log: $BUILD/logs/mac.log"
   ok "Built $app"
 
   if [[ $install == 1 ]]; then
@@ -221,7 +341,7 @@ cmd_mac() {
     rm -rf "$target/Marginalia.app"
     ditto "$app" "$target/Marginalia.app"
     ok "Installed to $target/Marginalia.app"
-    say "  Open it from Launchpad or Spotlight. Built on this Mac, it opens without any security prompt."
+    say "  Open it from Launchpad or Spotlight. Built on this Mac, it opens without a security prompt."
   fi
 }
 
@@ -241,6 +361,7 @@ cmd_dmg() {
 }
 
 cmd_teams() {
+  require_xcode
   local teams
   teams="$(list_teams)"
   [[ -n "$teams" ]] || die "Xcode doesn't know any Apple ID yet. Open Xcode › Settings › Accounts, click +, and sign in with an Apple ID (a free one works)."
@@ -248,26 +369,24 @@ cmd_teams() {
 }
 
 cmd_devices() {
+  require_xcode
   local ipads
   ipads="$(list_ipads)"
-  [[ -n "$ipads" ]] || die "No iPad found. Connect it with a cable, unlock it, and tap Trust on the iPad."
-  printf '%s\n' "$ipads" | while IFS=$'\t' read -r udid name state devmode; do
-    printf '%s  %s (%s, Developer Mode: %s)\n' "$udid" "$name" "$state" "$devmode"
+  [[ -n "$ipads" ]] || die "No iPad paired with this Mac. Connect it with a cable, unlock it, and tap Trust on the iPad."
+  printf '%s\n' "$ipads" | while IFS=$'\t' read -r udid name state devmode os; do
+    printf '%s  %s (iPadOS %s, %s, Developer Mode: %s)\n' "$udid" "$name" "$os" "$state" "$devmode"
   done
 }
 
 cmd_ipad() {
   local team="${MARGINALIA_TEAM:-$(config_get team)}" device="${MARGINALIA_DEVICE:-}"
-  # A remembered iPad is used if it can be reached (cable or Wi-Fi).
-  if [[ -z "$device" ]]; then
-    local remembered
-    remembered="$(config_get device)"
-    if [[ -n "$remembered" ]] && list_ipads | cut -f1 | grep -qx "$remembered"; then device="$remembered"; fi
-  fi
+  local renew=0 background=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --team) team="$2"; shift 2 ;;
-      --device) device="$2"; shift 2 ;;
+      --team) team="${2:?--team needs a team ID (see scripts/marginalia teams)}"; shift 2 ;;
+      --device) device="${2:?--device needs an iPad ID (see scripts/marginalia devices)}"; shift 2 ;;
+      --renew) renew=1; shift ;;            # used by refresh
+      --background) background=1; shift ;; # used by refresh: don't open the app
       *) die "unknown option $1 (use --team TEAMID, --device UDID)" ;;
     esac
   done
@@ -288,32 +407,49 @@ $(printf '%s\n' "$teams" | sed 's/^/  /')"
   config_set team "$team"
 
   # Each team needs its own bundle ID (Apple won't let two teams register the
-  # same one). Keep it stable so reinstalls keep her projects.
+  # same one). It must never change, or the reinstalled app starts empty.
   local bundle="${MARGINALIA_BUNDLE_ID:-$(config_get bundle)}"
   if [[ -z "$bundle" ]]; then
-    bundle="$DEFAULT_BUNDLE_ID.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')"
+    bundle="$BUNDLE_ID.$(printf '%s' "$team" | tr '[:upper:]' '[:lower:]')"
     config_set bundle "$bundle"
   fi
 
-  # Which iPad.
+  # Which iPad: the one asked for, else the remembered one, else the only one.
+  local ipads
+  ipads="$(list_ipads)"
   if [[ -z "$device" ]]; then
-    local ipads count
-    ipads="$(list_ipads)"
-    count="$(printf '%s' "$ipads" | grep -c . || true)"
-    [[ "$count" != 0 ]] || die "no iPad found. Connect it with a cable, unlock it, tap Trust, then run this again.
-  After the first install over a cable, Xcode can reach it over Wi-Fi too."
-    [[ "$count" == 1 ]] || die "several iPads found; pick one with --device:
+    local remembered
+    remembered="$(config_get device)"
+    if [[ -n "$remembered" ]] && printf '%s\n' "$ipads" | cut -f1 | grep -qx "$remembered"; then
+      device="$remembered"
+    else
+      local count
+      count="$(printf '%s' "$ipads" | grep -c . || true)"
+      [[ "$count" != 0 ]] || die "no iPad paired with this Mac. Connect it with a cable, unlock it, tap Trust, then run this again.
+  After the first install over a cable, this Mac can reach it over Wi-Fi too."
+      [[ "$count" == 1 ]] || die "several iPads found; pick one with --device:
 $(printf '%s\n' "$ipads" | cut -f1,2 | sed 's/^/  /')"
-    device="$(printf '%s' "$ipads" | cut -f1)"
-    local devmode
-    devmode="$(printf '%s' "$ipads" | cut -f4)"
-    if [[ "$devmode" == "disabled" ]]; then
-      die "Developer Mode is off on the iPad. On the iPad: Settings › Privacy & Security › Developer Mode › on, restart when asked, then run this again.
-  (If the switch isn't there, run this command once more; it appears after Xcode first talks to the iPad.)"
+      device="$(printf '%s' "$ipads" | cut -f1)"
     fi
   fi
 
+  local os devmode sdk
+  os="$(ipad_field "$device" 5)"; devmode="$(ipad_field "$device" 4)"; sdk="$(ios_sdk_version)"
+  if [[ -n "$os" && "$os" != "?" && -n "$sdk" ]] && (( $(major "$os") > $(major "$sdk") )); then
+    die "the iPad runs iPadOS $os but this Xcode only supports up to iOS $sdk. Update Xcode from the App Store."
+  fi
+  if [[ "$devmode" == "disabled" ]]; then
+    warn "Developer Mode is off on the iPad. The app will build, but installing needs it on:"
+    say  "    iPad › Settings › Privacy & Security › Developer Mode › on, then restart the iPad."
+    say  "    If the switch isn't there: with the iPad plugged in, open Xcode › Window › Devices and Simulators,"
+    say  "    select the iPad and wait for it to finish preparing; the switch appears after that."
+  fi
+
   generate_project
+  local app="$BUILD/ipad/Build/Products/Release-iphoneos/Marginalia.app" old_expiry
+  old_expiry="$(profile_expiry "$app")"
+  [[ $renew == 1 ]] && set_aside_cached_profiles "$bundle"
+
   step "Building Marginalia $VERSION for the iPad (team $team, bundle $bundle)"
   run_xcodebuild "$BUILD/logs/ipad.log" \
     -project Marginalia.xcodeproj -scheme Marginalia -configuration Release \
@@ -322,24 +458,41 @@ $(printf '%s\n' "$ipads" | cut -f1,2 | sed 's/^/  /')"
     -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     DEVELOPMENT_TEAM="$team" CODE_SIGN_STYLE=Automatic PRODUCT_BUNDLE_IDENTIFIER="$bundle" \
     build
-  local app="$BUILD/ipad/Build/Products/Release-iphoneos/Marginalia.app"
-  ok "Built and signed"
+  local expiry
+  expiry="$(profile_expiry "$app")"
+  if [[ -n "$expiry" ]]; then
+    ok "Built and signed until $(date -r "$expiry" '+%a %d %b %Y, %H:%M')"
+    if [[ $renew == 1 && -n "$old_expiry" ]] && (( expiry <= old_expiry )); then
+      warn "The signature's expiry didn't move. Open Xcode › Settings › Accounts, check the Apple ID is signed in, then try again."
+    fi
+  else
+    ok "Built and signed"
+  fi
 
   step "Installing on the iPad"
-  xcrun devicectl device install app --device "$device" "$app" >/dev/null || die "install failed. Is the iPad unlocked and connected?"
+  if ! xcrun devicectl device install app --device "$device" "$app" > "$BUILD/logs/install.log" 2>&1; then
+    if grep -qi "developer mode" "$BUILD/logs/install.log"; then
+      die "the iPad needs Developer Mode: Settings › Privacy & Security › Developer Mode › on, restart it, then run this again."
+    fi
+    die "install failed. Is the iPad unlocked and nearby (cable, or the same Wi-Fi)? Details: $BUILD/logs/install.log"
+  fi
   ok "Installed"
   config_set last_install "$(date +%s)"
   config_set device "$device"
-  if xcrun devicectl device process launch --device "$device" "$bundle" >/dev/null 2>&1; then
-    ok "Launched"
-  else
-    warn "Installed, but iPadOS won't open it until you trust the developer once:"
-    say  "    iPad › Settings › General › VPN & Device Management › your Apple ID › Trust"
+  [[ -n "$expiry" ]] && config_set expires "$expiry"
+
+  if [[ $background == 0 ]]; then
+    if xcrun devicectl device process launch --device "$device" "$bundle" >/dev/null 2>&1; then
+      ok "Opened on the iPad"
+    else
+      warn "Installed, but iPadOS won't open it until you trust the developer, once:"
+      say  "    iPad › Settings › General › VPN & Device Management › your Apple ID › Trust"
+    fi
   fi
   if [[ "$(list_teams | grep "^$team" | cut -f3)" == "free" ]]; then
     say ""
-    say "  Signed with a free Apple ID: the app stops opening after 7 days."
-    say "  Run scripts/marginalia ipad again any time to renew it. Projects are kept."
+    say "  Signed with a free Apple ID, so the app stops opening when the signature runs out (7 days)."
+    say "  scripts/marginalia refresh renews it; scripts/marginalia auto-refresh on does that for you."
   fi
 }
 
@@ -379,34 +532,62 @@ cmd_test() {
   ok "All tests passed"
 }
 
-# Free Apple IDs sign for 7 days. Reinstalling after 5 keeps a margin and
-# never loses projects (same bundle ID, installed over the old copy).
-REFRESH_AFTER_DAYS=5
-AGENT_LABEL="io.github.marginalia.refresh"
+cmd_xcode() {
+  require_xcode
+  generate_project
+  open "$ROOT/Marginalia.xcodeproj"
+  ok "Opened Marginalia.xcodeproj in Xcode"
+}
+
+# MARK: - Renewal
+
+# Free Apple IDs sign for 7 days. Renew once less than 2 days are left (or,
+# if the expiry is unknown, 5 days after the last install). Reinstalling over
+# the old copy keeps every project.
+RENEW_WITHIN_SECONDS=$(( 48 * 3600 ))
+FALLBACK_RENEW_DAYS=5
+AGENT_LABEL="com.ishansachdeva.marginalia.refresh"
 AGENT_PLIST="$HOME/Library/LaunchAgents/$AGENT_LABEL.plist"
 REFRESH_LOG="$HOME/Library/Logs/Marginalia-refresh.log"
 
 cmd_refresh() {
   local force=0
   [[ "${1:-}" == "--force" ]] && force=1
-  local last now age
-  last="$(config_get last_install)"; now="$(date +%s)"
-  if [[ -n "$last" && $force == 0 ]]; then
-    age=$(( (now - last) / 86400 ))
-    if (( age < REFRESH_AFTER_DAYS )); then
-      say "$(date '+%Y-%m-%d %H:%M') Installed $age day(s) ago; nothing to do (renews after $REFRESH_AFTER_DAYS)."
+  [[ -n "$(config_get team)" ]] || die "run scripts/marginalia ipad once first, with the iPad connected by cable."
+  local now expires last
+  now="$(date +%s)"; expires="$(config_get expires)"; last="$(config_get last_install)"
+  if [[ $force == 0 ]]; then
+    if [[ -n "$expires" ]] && (( expires - now > RENEW_WITHIN_SECONDS )); then
+      say "$(stamp) Signed until $(date -r "$expires" '+%Y-%m-%d %H:%M'); nothing to do yet."
+      return 0
+    fi
+    if [[ -z "$expires" && -n "$last" ]] && (( (now - last) / 86400 < FALLBACK_RENEW_DAYS )); then
+      say "$(stamp) Installed $(( (now - last) / 86400 )) day(s) ago; nothing to do yet."
       return 0
     fi
   fi
-  [[ -n "$(config_get team)" ]] || die "run scripts/marginalia ipad once first, with the iPad connected by cable."
-  say "$(date '+%Y-%m-%d %H:%M') Renewing the iPad install"
-  cmd_ipad
+  say "$(stamp) Renewing the iPad install"
+  cmd_ipad --renew --background
+}
+
+# A background job can't read Desktop, Documents, Downloads or iCloud Drive
+# without a privacy permission macOS only grants to apps.
+protected_location() {
+  case "$ROOT/" in
+    "$HOME/Desktop/"*|"$HOME/Documents/"*|"$HOME/Downloads/"*|"$HOME/Library/Mobile Documents/"*) return 0 ;;
+  esac
+  return 1
 }
 
 cmd_auto_refresh() {
   case "${1:-status}" in
     on)
       [[ -n "$(config_get team)" ]] || die "run scripts/marginalia ipad once first, with the iPad connected by cable."
+      if protected_location; then
+        die "macOS doesn't let background jobs read this folder ($ROOT).
+  Move the repository to your home folder first, for example:
+    mv \"$ROOT\" \"$HOME/marginalia\" && cd \"$HOME/marginalia\" && scripts/marginalia auto-refresh on"
+      fi
       mkdir -p "$(dirname "$AGENT_PLIST")" "$(dirname "$REFRESH_LOG")"
       cat > "$AGENT_PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -427,9 +608,9 @@ cmd_auto_refresh() {
 PLIST
       launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 || true
       launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
-      ok "Auto-refresh is on: every 6 hours this Mac checks, and renews the iPad app once it's $REFRESH_AFTER_DAYS days old."
-      say "  The iPad needs to be on the same Wi-Fi (or plugged in) at some point each week, and this Mac awake."
-      say "  Log: $REFRESH_LOG"
+      ok "Auto-refresh is on: every 6 hours this Mac checks, and renews the iPad app when less than 2 days are left."
+      say "  The iPad needs to be on the same Wi-Fi as this Mac (or plugged in) during those 2 days,"
+      say "  with this Mac awake. Log: $REFRESH_LOG"
       ;;
     off)
       launchctl bootout "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1 || true
@@ -437,12 +618,20 @@ PLIST
       ok "Auto-refresh is off."
       ;;
     status)
-      if launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; then ok "Auto-refresh is on"; else warn "Auto-refresh is off"; fi
-      local last
-      last="$(config_get last_install)"
-      if [[ -n "$last" ]]; then
-        say "  Last iPad install: $(date -r "$last" '+%Y-%m-%d %H:%M') ($(( ($(date +%s) - last) / 86400 )) days ago)"
+      if launchctl print "gui/$(id -u)/$AGENT_LABEL" >/dev/null 2>&1; then
+        ok "Auto-refresh is on"
+        local target
+        target="$(plutil -extract ProgramArguments.0 raw -o - "$AGENT_PLIST" 2>/dev/null || true)"
+        if [[ -n "$target" && ! -x "$target" ]]; then
+          bad "…but it points at $target, which no longer exists. Run scripts/marginalia auto-refresh on again."
+        fi
+      else
+        warn "Auto-refresh is off"
       fi
+      local expires last
+      expires="$(config_get expires)"; last="$(config_get last_install)"
+      [[ -n "$last" ]] && say "  Last iPad install: $(date -r "$last" '+%Y-%m-%d %H:%M')"
+      [[ -n "$expires" ]] && say "  Signed until:      $(date -r "$expires" '+%Y-%m-%d %H:%M')"
       if [[ -f "$REFRESH_LOG" ]]; then say "  Recent log:"; tail -5 "$REFRESH_LOG" | sed 's/^/    /'; fi
       ;;
     *) die "use: scripts/marginalia auto-refresh on|off|status" ;;
@@ -450,7 +639,7 @@ PLIST
 }
 
 cmd_help() {
-  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 case "${1:-help}" in
@@ -464,6 +653,7 @@ case "${1:-help}" in
   teams)   shift; cmd_teams "$@" ;;
   devices) shift; cmd_devices "$@" ;;
   test)    shift; cmd_test "$@" ;;
+  xcode)   shift; cmd_xcode "$@" ;;
   help|-h|--help) cmd_help ;;
   *) die "unknown command \"$1\". Run scripts/marginalia help" ;;
 esac
