@@ -401,6 +401,29 @@ final class ConversionTests: XCTestCase {
                       "slide 10 comes after slide 2, not after slide 1")
     }
 
+    func testWordKeepsTablesImagesAndLists() async throws {
+        let data = try await DocumentConverter.wordPDF(try fixture("brief.docx"))
+        try? data.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("brief-render.pdf"))
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        let text = try XCTUnwrap(pdf.string)
+        for expected in ["Brief: Harlow v. Brightwater", "Torts II", "Centered holding statement",
+                         "The gangway was not secured.", "Breach", "Disputed", "End of brief."] {
+            XCTAssertTrue(text.contains(expected), "missing \(expected)")
+        }
+        XCTAssertTrue(text.contains("1.") && text.contains("2."), "numbered list keeps its numbers")
+        XCTAssertTrue(text.contains("•"), "bullets keep their markers")
+    }
+
+    func testWordHTMLHasTheDocumentsStructure() throws {
+        let html = try WordHTMLConverter.convert(Data(contentsOf: try fixture("brief.docx"))).html
+        XCTAssertTrue(html.contains("<table"))
+        XCTAssertTrue(html.contains("<img src=\"data:image/png;base64,"))
+        XCTAssertTrue(html.contains("text-align:center"))
+        XCTAssertTrue(html.contains("text-decoration:underline"))
+        XCTAssertTrue(html.contains("font-size:18pt;color:#C00000"))
+        XCTAssertTrue(html.contains("<h1"), "the title becomes a heading")
+    }
+
     func testWordTextExtractorReadsParagraphs() throws {
         let text = try OfficeTextExtractor.attributedText(for: try fixture("memo.docx")).string
         XCTAssertTrue(text.contains("Memo on negligence\n"))

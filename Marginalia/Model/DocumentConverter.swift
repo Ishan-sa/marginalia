@@ -8,8 +8,9 @@ import WebKit
 /// excerpts and search work the same for every document.
 ///
 /// - PDF: used as is.
-/// - Word, PowerPoint, Excel, Pages, Keynote, Numbers: rendered by WebKit's
-///   built-in document viewer, then printed to PDF.
+/// - Word, PowerPoint, Excel, Pages, Keynote, Numbers: on iPad, rendered by
+///   WebKit's built-in document viewer, then printed to PDF. On the Mac,
+///   Word files are laid out by Marginalia from their XML.
 /// - Plain text, Markdown, RTF, HTML: laid out with UIKit's print system,
 ///   so the text stays selectable and searchable.
 /// - Images: one page per image, scaled to fit, with the words read by
@@ -106,7 +107,8 @@ enum DocumentConverter {
             guard let html = try? String(contentsOf: url, encoding: .utf8) else {
                 throw ConversionError.unreadable(name)
             }
-            data = paginate(UIMarkupTextPrintFormatter(markupText: html))
+            data = await paginateAfterLoading(UIMarkupTextPrintFormatter(markupText: html), page: paper.size,
+                                              insets: UIEdgeInsets(top: 72, left: 72, bottom: 72, right: 72))
         case .image:
             guard let image = UIImage(contentsOfFile: url.path) else { throw ConversionError.unreadable(name) }
             return await searchablePDF(from: [image])
@@ -124,8 +126,9 @@ enum DocumentConverter {
     }
 
     /// Word, PowerPoint and friends. On iPad, WebKit's document viewer keeps
-    /// the original layout; on the Mac (whose WebKit can't show Office files)
-    /// or if WebKit fails, the text is read straight from the file.
+    /// the original layout. On the Mac (whose WebKit can't show Office files)
+    /// or if WebKit fails, Word files are laid out from their XML,
+    /// and as a last resort the bare text is read out.
     private static func officePDF(_ url: URL) async throws -> Data {
         #if !targetEnvironment(macCatalyst)
         if let data = try? await WebDocumentRenderer().render(fileURL: url),
@@ -134,10 +137,26 @@ enum DocumentConverter {
             return data
         }
         #endif
+        switch url.pathExtension.lowercased() {
+        case "docx":
+            if let data = try? await wordPDF(url) { return data }
+        default:
+            break
+        }
         guard let text = try? OfficeTextExtractor.attributedText(for: url) else {
             throw ConversionError.renderedEmpty(url.lastPathComponent)
         }
         return paginate(UISimpleTextPrintFormatter(attributedText: text))
+    }
+
+    /// A Word file laid out from its own XML, on its own page size.
+    static func wordPDF(_ url: URL) async throws -> Data {
+        let word = try WordHTMLConverter.convert(Data(contentsOf: url))
+        let m = word.margins
+        let data = await paginateAfterLoading(
+            UIMarkupTextPrintFormatter(markupText: word.html), page: word.pageSize,
+            insets: UIEdgeInsets(top: m.top, left: m.left, bottom: m.bottom, right: m.right))
+        return trimmingTrailingBlankPages(data)
     }
 
     // MARK: Text recognition
@@ -163,14 +182,40 @@ enum DocumentConverter {
 
     static let paper = CGRect(x: 0, y: 0, width: 612, height: 792)  // US Letter
 
-    /// Lays out a print formatter onto Letter pages with one-inch margins.
+    /// Lays out a print formatter onto pages (Letter with one-inch margins
+    /// unless told otherwise).
     static func paginate(_ formatter: UIPrintFormatter, margin: CGFloat = 72) -> Data {
+        paginate(formatter, page: paper.size,
+                 insets: UIEdgeInsets(top: margin, left: margin, bottom: margin, right: margin))
+    }
+
+    static func paginate(_ formatter: UIPrintFormatter, page: CGSize, insets: UIEdgeInsets) -> Data {
+        let renderer = printRenderer(formatter, page: page, insets: insets)
+        return draw(renderer, page: page)
+    }
+
+    /// Like `paginate`, but first gives the formatter a moment to decode the
+    /// pictures in its HTML; drawing straight away leaves them blank.
+    static func paginateAfterLoading(_ formatter: UIPrintFormatter, page: CGSize,
+                                     insets: UIEdgeInsets) async -> Data {
+        let renderer = printRenderer(formatter, page: page, insets: insets)
+        _ = renderer.numberOfPages  // starts layout and image loading
+        try? await Task.sleep(for: .milliseconds(600))
+        return draw(renderer, page: page)
+    }
+
+    private static func printRenderer(_ formatter: UIPrintFormatter, page: CGSize,
+                                      insets: UIEdgeInsets) -> UIPrintPageRenderer {
+        let paperRect = CGRect(origin: .zero, size: page)
         let renderer = UIPrintPageRenderer()
         renderer.addPrintFormatter(formatter, startingAtPageAt: 0)
-        renderer.setValue(NSValue(cgRect: paper), forKey: "paperRect")
-        renderer.setValue(NSValue(cgRect: paper.insetBy(dx: margin, dy: margin)), forKey: "printableRect")
+        renderer.setValue(NSValue(cgRect: paperRect), forKey: "paperRect")
+        renderer.setValue(NSValue(cgRect: paperRect.inset(by: insets)), forKey: "printableRect")
+        return renderer
+    }
 
-        return UIGraphicsPDFRenderer(bounds: paper).pdfData { context in
+    private static func draw(_ renderer: UIPrintPageRenderer, page: CGSize) -> Data {
+        UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: page)).pdfData { context in
             let pages = renderer.numberOfPages
             renderer.prepare(forDrawingPages: NSRange(location: 0, length: pages))
             for page in 0..<pages {
