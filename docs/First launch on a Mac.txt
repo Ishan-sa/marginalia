@@ -22,4 +22,4 @@ Prefer Terminal? This does the same as steps 3–6:
 Your projects are kept on this Mac, in Marginalia's own folder. Updating
 the app (replacing it in Applications with a newer copy) keeps them.
 
-Source code, help and updates: see the README in the project's repository.
+Source code, help and updates: https://github.com/Ishan-sa/marginalia
