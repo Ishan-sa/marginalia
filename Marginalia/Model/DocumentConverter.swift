@@ -12,7 +12,9 @@ import WebKit
 ///   built-in document viewer, then printed to PDF.
 /// - Plain text, Markdown, RTF, HTML: laid out with UIKit's print system,
 ///   so the text stays selectable and searchable.
-/// - Images: one page per image, scaled to fit.
+/// - Images: one page per image, scaled to fit, with the words read by
+///   on-device text recognition so photos of handouts can be searched.
+/// - Scanned PDFs: pages with no text get the same text layer.
 @MainActor
 enum DocumentConverter {
     enum Kind: Equatable {
@@ -107,7 +109,7 @@ enum DocumentConverter {
             data = paginate(UIMarkupTextPrintFormatter(markupText: html))
         case .image:
             guard let image = UIImage(contentsOfFile: url.path) else { throw ConversionError.unreadable(name) }
-            return imagePDF(image)
+            return await searchablePDF(from: [image])
         case .office:
             data = try await officePDF(url)
         }
@@ -136,6 +138,25 @@ enum DocumentConverter {
             throw ConversionError.renderedEmpty(url.lastPathComponent)
         }
         return paginate(UISimpleTextPrintFormatter(attributedText: text))
+    }
+
+    // MARK: Text recognition
+
+    /// Photos as pages, with their words recognized off the main thread.
+    static func searchablePDF(from images: [UIImage]) async -> Data {
+        let boxed = UncheckedImages(images: images)
+        return await Task.detached(priority: .userInitiated) {
+            TextRecognizer.searchablePDF(from: boxed.images)
+        }.value
+    }
+
+    /// For a PDF with scanned pages, a copy with their text recognized; nil
+    /// when the PDF already has text everywhere (or the scans hold none).
+    static func recognizingScannedPages(at url: URL) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            guard let document = PDFDocument(url: url) else { return nil }
+            return TextRecognizer.addingTextLayer(to: document)
+        }.value
     }
 
     // MARK: Helpers
@@ -181,28 +202,6 @@ enum DocumentConverter {
             .foregroundColor: UIColor.black,
             .paragraphStyle: paragraph
         ])
-    }
-
-    /// One page the shape of the image, scaled to Letter width.
-    static func imagePDF(_ image: UIImage) -> Data {
-        let width = paper.width
-        let height = max(1, image.size.height * width / max(image.size.width, 1))
-        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
-        return UIGraphicsPDFRenderer(bounds: bounds).pdfData { context in
-            context.beginPage()
-            image.draw(in: bounds)
-        }
-    }
-
-    /// Converts several images into one multi-page PDF (e.g. photos of a
-    /// handout).
-    static func imagesPDF(_ images: [UIImage]) -> Data {
-        let doc = PDFDocument()
-        for image in images {
-            guard let page = PDFDocument(data: imagePDF(image))?.page(at: 0) else { continue }
-            doc.insert(page, at: doc.pageCount)
-        }
-        return doc.dataRepresentation() ?? Data()
     }
 }
 
@@ -275,4 +274,9 @@ private final class WebDocumentRenderer: NSObject, WKNavigationDelegate {
                  withError error: Error) {
         finish(error)
     }
+}
+
+/// UIImage is safe to read from another thread once created.
+private struct UncheckedImages: @unchecked Sendable {
+    let images: [UIImage]
 }

@@ -85,13 +85,18 @@ final class ProjectSession {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             do {
                 let ref: DocumentRef
+                let title = url.deletingPathExtension().lastPathComponent
                 if DocumentConverter.kind(of: url) == .pdf {
-                    ref = try store.copyDocument(from: url, into: project.id)
+                    // Scanned PDFs get their text recognized so they can be
+                    // highlighted and searched like any other.
+                    if let searchable = await DocumentConverter.recognizingScannedPages(at: url) {
+                        ref = try store.writeDocument(data: searchable, title: title, into: project.id)
+                    } else {
+                        ref = try store.copyDocument(from: url, into: project.id)
+                    }
                 } else {
                     let data = try await DocumentConverter.pdfData(for: url)
-                    ref = try store.writeDocument(data: data,
-                                                  title: url.deletingPathExtension().lastPathComponent,
-                                                  into: project.id)
+                    ref = try store.writeDocument(data: data, title: title, into: project.id)
                 }
                 project.documents.append(ref)
                 activeDocumentID = ref.id

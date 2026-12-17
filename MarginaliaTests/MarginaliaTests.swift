@@ -550,3 +550,69 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(root, StorageSettings.localRoot)
     }
 }
+
+// MARK: - Text recognition
+
+@MainActor
+final class TextRecognitionTests: XCTestCase {
+    /// A "photo" of printed text: black words on white, no text layer.
+    private func photo(_ lines: [String]) -> UIImage {
+        let size = CGSize(width: 1600, height: 220 * CGFloat(lines.count) + 200)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(origin: .zero, size: size))
+            for (i, line) in lines.enumerated() {
+                (line as NSString).draw(at: CGPoint(x: 100, y: 100 + CGFloat(i) * 220), withAttributes: [
+                    .font: UIFont(name: "Georgia", size: 72)!, .foregroundColor: UIColor.black
+                ])
+            }
+        }
+    }
+
+    func testPhotoOfTextBecomesSearchable() async throws {
+        let data = await DocumentConverter.searchablePDF(from: [photo(["The duty of care", "is owed to passengers"])])
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        XCTAssertEqual(pdf.pageCount, 1)
+        let text = try XCTUnwrap(pdf.string)
+        XCTAssertTrue(text.contains("duty of care"), "words keep their spaces: \(text)")
+        XCTAssertFalse(pdf.findString("owed to passengers", withOptions: .caseInsensitive).isEmpty)
+    }
+
+    func testSelectionSitsOverTheWord() async throws {
+        let data = await DocumentConverter.searchablePDF(from: [photo(["Negligence"])])
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        let page = try XCTUnwrap(pdf.page(at: 0))
+        let hit = try XCTUnwrap(pdf.findString("Negligence", withOptions: []).first)
+        let box = hit.bounds(for: page)
+        // The word was drawn at x = 100 px of a 1600 px wide photo, on a
+        // 612 pt wide page.
+        XCTAssertEqual(box.minX, 100 * 612 / 1600, accuracy: 8)
+        let pageHeight = page.bounds(for: .mediaBox).height
+        XCTAssertGreaterThan(box.minY, pageHeight * 0.3, "near the top of the page")
+    }
+
+    func testScannedPDFGetsATextLayerAndTypedPDFIsLeftAlone() async throws {
+        // A scan: a PDF page that is only a picture.
+        let image = photo(["Res ipsa loquitur"])
+        let scan = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 612, height: 200)).pdfData { c in
+            c.beginPage()
+            image.draw(in: CGRect(x: 0, y: 0, width: 612, height: 200))
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let scanURL = folder.appendingPathComponent("scan.pdf")
+        try scan.write(to: scanURL)
+
+        let recognized = await DocumentConverter.recognizingScannedPages(at: scanURL)
+        let fixed = try XCTUnwrap(recognized)
+        XCTAssertTrue(try XCTUnwrap(PDFDocument(data: fixed)?.string).contains("ipsa loquitur"))
+
+        let typedURL = folder.appendingPathComponent("typed.pdf")
+        try SampleDocument.makePDF().write(to: typedURL)
+        let untouched = await DocumentConverter.recognizingScannedPages(at: typedURL)
+        XCTAssertNil(untouched)
+    }
+}
