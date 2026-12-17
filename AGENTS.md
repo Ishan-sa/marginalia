@@ -8,7 +8,8 @@ in this repository. There are two jobs you may be asked to do:
    [Setting up Marginalia](#setting-up-marginalia).
 2. **Work on the code.** See [Working on the code](#working-on-the-code).
 
-If the request is vague ("set this up", "install this", "help me use this"), it's job 1.
+If the request is vague ("set this up", "install this", "help me use this"), it's job 1. If
+Marginalia is already installed and they want the newest version, go to [Updating](#updating).
 
 ---
 
@@ -132,8 +133,7 @@ jobs read those folders. If it is, move it before building, for example
    Security › Open Anyway**, and enter their Mac password. Either way it's needed only once.
 4. Open it (`open -a Marginalia`) and confirm the Marginalia window appears.
 
-To update later, replace the app in Applications with a newer copy the same way; their projects
-are kept.
+To update later, see [Updating](#updating).
 
 ### Path B: Mac, built from source
 
@@ -144,7 +144,7 @@ open -a Marginalia
 
 This builds for Apple silicon and Intel and copies the app to `/Applications` (or
 `~/Applications`). A copy built on the same Mac opens without any security prompt. To update
-later: `git pull`, then run the same command; their projects are kept.
+later, see [Updating](#updating).
 
 ### Path C: iPad
 
@@ -224,12 +224,71 @@ each project folder can be AirDropped or copied to the other device's Marginalia
 the folder is `~/Library/Containers/com.ishansachdeva.marginalia/Data/Documents/Projects`. The
 app picks up copied projects the next time it opens.
 
+### Updating
+
+Use this section when they ask to update Marginalia or get the latest version. Updating never
+touches their projects, whichever way the app was installed. Don't delete the app's data folder
+or the iPad app to "start clean".
+
+1. **Get the latest code and instructions.** In this repository, run `git pull`, then reread this
+   section in case it changed. Do this whichever way the app was installed. If `git pull` stops
+   because files here were changed, show them what changed (`git status`) and ask before stashing
+   or discarding anything.
+
+2. **Compare the installed version with the newest release.**
+   ```bash
+   defaults read /Applications/Marginalia.app/Contents/Info.plist CFBundleShortVersionString
+   curl -fsSL https://api.github.com/repos/Ishan-sa/marginalia/releases/latest | grep '"tag_name"'
+   ```
+   (The app may be in `~/Applications` instead.) The release tag has a leading `v`. If the
+   versions match, the Mac is up to date; tell them so and stop, unless they also want the iPad
+   updated.
+
+3. **Work out how the Mac app was installed.** If this repository has a `build/mac` folder, it was
+   built from source (Path B). If it doesn't, it came from the disk image (Path A). If you can't
+   tell, ask: "Did we download Marginalia, or build it on this Mac with Xcode?" Both methods
+   install the same app and keep projects, so a wrong guess costs only time. Don't move someone
+   from the disk image to building from source (that means installing Xcode) just to update.
+
+4. **Mac, from the disk image.** Download the newest disk image; an older `Marginalia-*.dmg`
+   already in Downloads is out of date, so don't reuse it. Quit the app, then replace it.
+   Removing the old app doesn't affect their projects, which live in
+   `~/Library/Containers/com.ishansachdeva.marginalia`.
+   ```bash
+   url=$(curl -fsSL https://api.github.com/repos/Ishan-sa/marginalia/releases/latest | grep -o 'https://[^"]*\.dmg' | head -1)
+   curl -fL -o ~/Downloads/"${url##*/}" "$url"
+   osascript -e 'quit app "Marginalia"'
+   hdiutil attach -nobrowse -mountpoint /tmp/marginalia-dmg ~/Downloads/"${url##*/}"
+   rm -rf /Applications/Marginalia.app
+   ditto /tmp/marginalia-dmg/Marginalia.app /Applications/Marginalia.app
+   hdiutil detach /tmp/marginalia-dmg
+   ```
+   Then `open -a Marginalia`. A copy downloaded with `curl` normally opens without a security
+   prompt. If macOS blocks it anyway, handle it as in
+   [Path A](#path-a-mac-from-the-ready-made-disk-image) step 3.
+
+5. **Mac, built from source.** Rebuild from the code you just pulled:
+   ```bash
+   osascript -e 'quit app "Marginalia"'
+   scripts/marginalia mac --install
+   open -a Marginalia
+   ```
+
+6. **iPad.** With the iPad unlocked and either plugged in or on the same Wi-Fi:
+   ```bash
+   scripts/marginalia ipad
+   ```
+   This also restarts the 7-day signature. With automatic renewal on, the pulled code would reach
+   the iPad anyway at the next renewal, within a week; this command updates it now.
+
+7. **Tell them** which version they have now and what changed, in a sentence or two from the
+   release notes on the repository's GitHub releases page.
+
 ### When you're done
 
 Tell them, briefly: what's installed and where, how to open it, whether the iPad renews itself and
-until when it's signed, and how to update later ("ask me to update Marginalia": `git pull`, then
-the same install commands). Offer to open the tutorial project (on first launch the app offers
-one).
+until when it's signed, and that to update later they can just ask you to "update Marginalia".
+Offer to open the tutorial project (on first launch the app offers one).
 
 ### Troubleshooting
 
